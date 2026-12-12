@@ -198,6 +198,28 @@
   .cmp-move { border: 0; background: transparent; font-family: var(--serif); font-size: 14px; font-weight: 600; color: var(--ink); padding: 2px 4px; border-radius: 4px; }
   .cmp-move:hover { background: #f3e6d6; color: var(--accent); }
   .loading { color: var(--muted); padding: 14px; text-align: center; font-size: 13px; }
+
+  /* ---------------------------------------------------------- guide */
+  .guide-card { border: 1px solid var(--line); border-radius: 8px; background: #fff; padding: 10px 12px; margin-bottom: 9px; }
+  .guide-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .guide-ref { font-family: var(--mono); font-weight: 700; color: var(--accent); font-size: 12.5px; }
+  .guide-players { font-family: var(--serif); font-size: 14px; margin: 4px 0; }
+  .guide-meta { font-size: 11.5px; color: var(--muted); line-height: 1.7; }
+  .guide-keymoves { display: flex; gap: 6px; flex-wrap: wrap; margin: 7px 0; }
+  .key-btn { border: 1px solid var(--line); background: #fdfbf6; border-radius: 999px; padding: 3px 11px; font-size: 12px; color: var(--accent); }
+  .key-btn:hover { background: var(--accent-soft); }
+  .key-btn.done { background: var(--ok-bg); border-color: #bfe3cd; color: var(--green); font-weight: 700; }
+  .guide-actions { display: flex; gap: 6px; margin-top: 7px; flex-wrap: wrap; }
+  .guide-actions button { border: 1px solid var(--line); background: #fdfbf6; border-radius: 6px; padding: 5px 12px; font-size: 12px; color: var(--accent); }
+  .guide-actions button:hover { background: var(--accent-soft); }
+  .guide-actions button.approve { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .guide-actions button:disabled { opacity: .45; }
+  .badge.recommended { background: var(--warn-bg); color: var(--amber); }
+  .badge.reviewed { background: #eef2ff; color: var(--blue); }
+  .badge.approved { background: var(--ok-bg); color: var(--green); }
+  .badge.rejected { background: var(--danger-bg); color: var(--red); }
+  .reprint-note { font-size: 11px; color: var(--red); background: var(--danger-bg); border-radius: 6px; padding: 3px 8px; margin-top: 5px; display: inline-block; }
+  .catalog-entry { border: 1px solid #bfe3cd; border-radius: 8px; background: #f7fcf9; padding: 9px 11px; margin-bottom: 8px; font-size: 12.5px; }
   @media (max-width: 1180px) {
     .layout { grid-template-columns: 300px minmax(0,1fr); }
     .right-pane { grid-column: 1 / -1; max-height: 420px; }
@@ -258,6 +280,7 @@
   <aside class="pane right-pane">
     <nav class="tabs">
       <button type="button" data-tab="search" class="active">检索</button>
+      <button type="button" data-tab="guide">导读</button>
       <button type="button" data-tab="draft">末局预览</button>
       <button type="button" data-tab="compare">开局对照</button>
     </nav>
@@ -268,6 +291,38 @@
         <button type="submit">检索</button>
       </form>
       <div id="search-results"><div class="placeholder">支持多词 AND；着法命中会锚定到具体手。草稿与旁路局号不参与检索。</div></div>
+    </section>
+
+    <section data-panel="guide" class="tab-panel">
+      <form id="guide-form" class="pin-composer">
+        <label>教练布局关键词（空格分隔，AND）</label>
+        <input id="guide-opening" placeholder="如：中炮 / 屏风马 / 仙人指路" autocomplete="off">
+        <div class="row2">
+          <div>
+            <label>难度（按实谱手数分档）</label>
+            <input id="guide-difficulty" list="difficulty-options" placeholder="入门/中级/高级/名局" autocomplete="off">
+            <datalist id="difficulty-options">
+              <option value="入门"><option value="中级"><option value="高级"><option value="名局">
+            </datalist>
+          </div>
+          <div>
+            <label>荐局上限</label>
+            <input id="guide-limit" type="number" min="1" value="30">
+          </div>
+        </div>
+        <div class="btn-row">
+          <button type="submit">按口径荐局</button>
+          <button type="button" class="ghost" id="guide-demo">60局样谱演练</button>
+        </div>
+        <div id="guide-msg"></div>
+      </form>
+      <div class="draft-actions">
+        <button type="button" id="guide-refresh">刷新荐局</button>
+        <button type="button" id="guide-catalog-btn">查看入册目录</button>
+      </div>
+      <div id="guide-summary" class="dim"></div>
+      <div id="guide-list"></div>
+      <div id="guide-catalog"></div>
     </section>
 
     <section data-panel="draft" class="tab-panel">
@@ -785,6 +840,171 @@ function renderCompare(data) {
     </table>`;
   $$(".cmp-move", $("#compare-view")).forEach(btn => btn.addEventListener("click", () => openGame(btn.dataset.ref, +btn.dataset.n)));
 }
+
+/* ------------------------------------------------------------- guide */
+const GUIDE_STATUS_LABEL = { recommended: "待复核", reviewed: "已复核", approved: "已入册", rejected: "已驳回" };
+
+function guideProfileBody() {
+  const keywords = $("#guide-opening").value.trim().split(/\s+/).filter(Boolean);
+  return {
+    name: "web-coach",
+    opening_keywords: keywords,
+    difficulty: $("#guide-difficulty").value.trim(),
+    limit: parseInt($("#guide-limit").value || "30", 10),
+  };
+}
+
+function renderGuidePicks(picks) {
+  const box = $("#guide-list");
+  const counts = picks.reduce((m, p) => (m[p.status] = (m[p.status] || 0) + 1, m), {});
+  $("#guide-summary").innerHTML =
+    `共 ${picks.length} 局 · ` +
+    Object.entries(counts).map(([k, v]) => `${GUIDE_STATUS_LABEL[k] || k} ${v}`).join(" · ") +
+    ' · 未完对局与同局转载不会被荐';
+  if (!picks.length) {
+    box.innerHTML = '<div class="placeholder">按教练口径荐局后，这里出现候选；编辑需点回每个关键手才能批准入册。</div>';
+    return;
+  }
+  box.innerHTML = picks.map(p => {
+    const done = new Set(p.reviewed_moves || []);
+    const canApprove = p.status !== "approved" && p.status !== "rejected" &&
+      (p.key_moves || []).every(n => done.has(n));
+    return `<div class="guide-card" data-pick="${esc(p.pick_id)}" data-ref="${esc(p.ref)}">
+      <div class="guide-head">
+        <span class="guide-ref">${esc(p.ref)} · 卷${p.volume_no} 局${p.game_no}${p.paper_page != null ? ` · 纸页${p.paper_page}` : ""}</span>
+        <span class="badge ${esc(p.status)}">${esc(GUIDE_STATUS_LABEL[p.status] || p.status)}</span>
+      </div>
+      <div class="guide-players">${esc(p.red || "?")} vs ${esc(p.black || "?")} ${p.result ? "· " + esc(p.result) : ""}</div>
+      <div class="guide-meta">难度 <b>${esc(p.difficulty)}</b> · ${p.move_count} 手
+        · 布局 ${(p.opening_keywords || []).map(esc).join(" / ") || "—"}
+        · 教练 ${esc(p.coach)}</div>
+      <div class="guide-keymoves">
+        ${(p.key_moves || []).map(n => `<button type="button" class="key-btn ${done.has(n) ? "done" : ""}"
+          data-act="review" data-n="${n}" title="点回纸谱关键手并标记复核">第${n}手${done.has(n) ? " ✓" : ""}</button>`).join("")}
+      </div>
+      ${(p.reprint_refs || []).length ? `<div class="reprint-note">同局异卷转载（不重选）：${p.reprint_refs.map(esc).join("、")}</div>` : ""}
+      <div class="guide-actions">
+        <button type="button" data-act="open">打开整局</button>
+        <button type="button" class="approve" data-act="approve" ${canApprove ? "" : "disabled"}>批准入册</button>
+        <button type="button" data-act="reject" ${p.status === "approved" ? "disabled" : ""}>驳回</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+async function loadGuidePicks(status) {
+  const qs = status ? "?status=" + encodeURIComponent(status) : "";
+  const data = await api("/api/guide/picks" + qs);
+  renderGuidePicks(data.picks || []);
+}
+
+$("#guide-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const msg = $("#guide-msg");
+  msg.className = "";
+  msg.textContent = "荐局中…";
+  try {
+    const data = await api("/api/guide/recommend", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(guideProfileBody()),
+    });
+    renderGuidePicks(data.picks || []);
+    $("#guide-catalog").innerHTML = "";
+    msg.textContent = `新增 ${data.created.length} 局候选；转载局已去重，未完局不参与。`;
+  } catch (err) {
+    msg.className = "err";
+    msg.textContent = "荐局失败：" + err.message;
+  }
+});
+
+$("#guide-refresh").addEventListener("click", () => loadGuidePicks().catch(e => alert(e.message)));
+
+$("#guide-list").addEventListener("click", async e => {
+  const card = e.target.closest(".guide-card");
+  if (!card) return;
+  const pickId = card.dataset.pick;
+  const ref = card.dataset.ref;
+  const btn = e.target.closest("button[data-act]");
+  if (!btn) return;
+  const act = btn.dataset.act;
+  try {
+    if (act === "open") {
+      openGame(ref, null);
+      return;
+    }
+    if (act === "review") {
+      const n = parseInt(btn.dataset.n, 10);
+      const r = await api(`/api/guide/pick/${encodeURIComponent(pickId)}/review`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ move_no: n }),
+      });
+      // 点回关键手：跳到纸谱落点，再刷新复核状态
+      await openGame(ref, n);
+      await loadGuidePicks();
+      $("#guide-msg").textContent = `已点回 ${ref} 第${n}手并标记复核（状态：${GUIDE_STATUS_LABEL[r.pick.status]}）。`;
+      $("#guide-msg").className = "";
+      return;
+    }
+    if (act === "approve") {
+      await api(`/api/guide/pick/${encodeURIComponent(pickId)}/approve`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+      });
+      await loadGuidePicks();
+      await loadGuideCatalog();
+      return;
+    }
+    if (act === "reject") {
+      await api(`/api/guide/pick/${encodeURIComponent(pickId)}/reject`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ note: "编辑驳回" }),
+      });
+      await loadGuidePicks();
+      await loadGuideCatalog();
+    }
+  } catch (err) {
+    alert("导读操作失败：" + err.message);
+  }
+});
+
+async function loadGuideCatalog() {
+  try {
+    const cat = await api("/api/guide/catalog");
+    const box = $("#guide-catalog");
+    if (!cat.entry_count) {
+      box.innerHTML = '<div class="placeholder">入册目录为空：批准后的名局才会写入 guide/catalog.json。</div>';
+      return;
+    }
+    box.innerHTML = `<div class="cmp-common">入册目录 <b>${cat.entry_count}</b> 局 · 卷号 [${cat.volume_nos.join(",")}]</div>` +
+      cat.entries.map(en => `<div class="catalog-entry">
+        <b>${esc(en.ref)}</b> 卷${en.paper.volume_no} 纸页${en.paper.paper_page} 局${en.paper.game_no}
+        · ${esc(en.red)} vs ${esc(en.black)} · ${esc(en.difficulty)} ${en.move_count}手
+        · 关键手 ${en.key_moves.join("/")}
+        ${en.reprint_refs.length ? `<div class="reprint-note">转载不重选：${en.reprint_refs.map(esc).join("、")}</div>` : ""}
+      </div>`).join("");
+  } catch (e) {
+    $("#guide-catalog").innerHTML = '<div class="placeholder">目录读取失败：' + esc(e.message) + "</div>";
+  }
+}
+
+$("#guide-catalog-btn").addEventListener("click", () => { loadGuideCatalog(); });
+
+$("#guide-demo").addEventListener("click", async () => {
+  const msg = $("#guide-msg");
+  msg.className = "";
+  msg.textContent = "60局样谱断口遍历演练中…";
+  try {
+    const r = await api("/api/demo/guide/build", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+    });
+    await loadGuidePicks();
+    msg.textContent = `断口不变量 ${r.cut_invariant_ok ? "通过" : "失败"}（测 ${r.cuts_tested} 个断口）；` +
+      `60 局记录中未完 ${r.expected.unfinished_refs.length} 局不发布、转载 ${r.expected.reprint_refs.length} 局去重。`;
+  } catch (err) {
+    msg.className = "err";
+    msg.textContent = "演练失败：" + err.message;
+  }
+});
 
 /* ------------------------------------------------------------- tabs / init */
 $$(".tabs button").forEach(b => b.addEventListener("click", () => switchTab(b.dataset.tab)));

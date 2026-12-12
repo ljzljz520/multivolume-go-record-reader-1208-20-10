@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Sequence
 
 from .acceptance import run_acceptance
-from .fixtures import build_corpus_ten_volumes, build_special_pair, generate_bench_file
+from .fixtures import build_corpus_ten_volumes, build_guide_corpus, build_special_pair, generate_bench_file
+from .guide import GuideStore, guide_cut_positions, run_guide_catalog
+from .model import CoachProfile
 from .parser import IncrementalParser, check_chunk_cuts, parse_all
 from .store import Library
 
@@ -32,6 +34,12 @@ def cmd_gen(args: argparse.Namespace) -> int:
         (out / "pair_vol1_segment.qipu").write_bytes(pair.vol1_segment + pair.boundary1)
         (out / "pair_vol2_segment.qipu").write_bytes(pair.vol2_segment + pair.boundary2)
         print(f"wrote {out/'special_pair.qipu'} ({len(pair.combined)} bytes)")
+    if args.kind in ("guide", "all"):
+        guide_corpus = build_guide_corpus()
+        path = out / "guide60.qipu"
+        path.write_bytes(guide_corpus.stream)
+        print(f"wrote {path} ({len(guide_corpus.stream)} bytes, "
+              f"{guide_corpus.total_game_headers} headers / {guide_corpus.closed_game_count} closed)")
     if args.kind in ("bench", "all"):
         info = generate_bench_file(out / f"bench{args.size_mb:g}m.qipu", args.size_mb)
         print(f"wrote {info['path']} ({info['bytes']} bytes, {info['games']} games)")
@@ -78,6 +86,41 @@ def cmd_search(args: argparse.Namespace) -> int:
         print(f"[卷{h.volume_no} 页{h.page} 局{h.game_no}] {h.ref} "
               f"{h.red} vs {h.black} :: {anchor}")
     print(f"{len(hits)} hit(s)")
+    return 0
+
+
+def cmd_guide(args: argparse.Namespace) -> int:
+    lib = Library(args.store)
+    if args.files:
+        # Build the guide straight from a qipu stream through every named cut.
+        data = b"".join(Path(f).read_bytes() for f in args.files)
+        cuts = guide_cut_positions(data) if not args.no_cuts else []
+        profile = CoachProfile.from_dict({
+            "opening_keywords": args.opening or [],
+            "difficulty": args.difficulty or "",
+            "limit": args.limit,
+        })
+        run = run_guide_catalog(lib, data, profile, cuts=cuts)
+        print(f"cut traversal: invariant_ok={run.invariant_ok} cuts={run.cuts_tested}")
+        if not run.invariant_ok:
+            print(json.dumps(run.failures[:3], ensure_ascii=False), file=sys.stderr)
+            return 1
+        guide = GuideStore(lib)
+    else:
+        guide = GuideStore(lib)
+        profile = CoachProfile.from_dict({
+            "opening_keywords": args.opening or [],
+            "difficulty": args.difficulty or "",
+            "limit": args.limit,
+        })
+        created = guide.recommend(profile)
+        print(f"recommended {len(created)} new pick(s)")
+    if args.catalog:
+        _print_json(guide.catalog())
+        return 0
+    for p in guide.list_picks(args.status):
+        print(f"[{p.status}] {p.ref} 卷{p.volume_no} 局{p.game_no} {p.difficulty} {p.move_count}手 "
+              f"关键手={p.key_moves} 转载={p.reprint_refs}")
     return 0
 
 
@@ -172,7 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     g = sub.add_parser("gen", help="generate fixture corpora")
     g.add_argument("--out", default="fixtures-generated")
-    g.add_argument("--kind", choices=["corpus10", "pair", "bench", "all"], default="all")
+    g.add_argument("--kind", choices=["corpus10", "pair", "guide", "bench", "all"], default="all")
     g.add_argument("--size-mb", type=float, default=50.0)
     g.set_defaults(func=cmd_gen)
 
@@ -200,6 +243,17 @@ def build_parser() -> argparse.ArgumentParser:
     gm.add_argument("--move", type=int, default=None, help="highlight/anchor move number")
     gm.add_argument("--json", action="store_true")
     gm.set_defaults(func=cmd_game)
+
+    gd = sub.add_parser("guide", help="名局导读：按教练布局/难度荐局并复核入册")
+    gd.add_argument("--store", required=True)
+    gd.add_argument("files", nargs="*", help="optional qipu streams; cut-traversed before recommending")
+    gd.add_argument("--opening", action="append", help="布局关键词，可重复（AND）")
+    gd.add_argument("--difficulty", choices=["入门", "中级", "高级", "名局"], default="")
+    gd.add_argument("--limit", type=int, default=30)
+    gd.add_argument("--status", choices=["recommended", "reviewed", "approved", "rejected"], default=None)
+    gd.add_argument("--catalog", action="store_true", help="print the approved catalog JSON")
+    gd.add_argument("--no-cuts", action="store_true", help="skip cut traversal when ingesting files")
+    gd.set_defaults(func=cmd_guide)
 
     cc = sub.add_parser("check-cuts", help="verify chunk-boundary invariance for a file")
     cc.add_argument("file")

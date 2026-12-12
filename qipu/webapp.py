@@ -18,13 +18,16 @@ from urllib.parse import parse_qs, urlparse
 
 from .errors import QipuError, UnknownRef
 from .fixtures import build_special_pair
-from .model import parse_ref
+from .guide import GuideError, GuideStore, run_guide_catalog
+from .fixtures import build_guide_corpus
+from .model import parse_ref, CoachProfile
 from .store import Library, IngestSession
 
 _WEB_DIR = Path(__file__).resolve().parent / "web"
 _INDEX_HTML = (_WEB_DIR / "index.html").read_text(encoding="utf-8")
 _SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _REF_RE = re.compile(r"^v\d{4}-g\d{4}$")
+_PICK_RE = re.compile(r"^pick-[0-9a-f]{12}$")
 
 
 class ReaderServer(ThreadingHTTPServer):
@@ -149,6 +152,14 @@ class ReaderHandler(BaseHTTPRequestHandler):
             elif path.startswith("/api/pin/"):
                 pin_id = path[len("/api/pin/"):]
                 self._send_json(lib.resolve_pin(pin_id))
+            elif path == "/api/guide/picks":
+                status = query.get("status", [None])[0]
+                guide = GuideStore(lib)
+                self._send_json({"picks": [p.to_dict() for p in guide.list_picks(status)]})
+            elif path.startswith("/api/guide/pick/"):
+                self._get_guide_pick(path, lib)
+            elif path == "/api/guide/catalog":
+                self._send_json(GuideStore(lib).catalog())
             elif path == "/api/compare":
                 a = query.get("a", [""])[0]
                 b = query.get("b", [""])[0]
@@ -188,6 +199,15 @@ class ReaderHandler(BaseHTTPRequestHandler):
             raise UnknownRef(f"no draft session {sid}")
         self._send_json(json.loads(preview.read_text(encoding="utf-8")))
 
+    def _get_guide_pick(self, path: str, lib: Library) -> None:
+        pick_id = path[len("/api/guide/pick/"):]
+        if not _PICK_RE.fullmatch(pick_id):
+            raise ValueError(f"bad guide pick id {pick_id!r}")
+        pick = GuideStore(lib).get_pick(pick_id)
+        # Resolve every key-move click so the editor can jump straight to paper.
+        clicks = [lib.resolve_click(pick.ref, n).to_dict() for n in pick.key_moves]
+        self._send_json({"pick": pick.to_dict(), "key_move_clicks": clicks})
+
     # ------------------------------------------------------------ POST
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -204,6 +224,16 @@ class ReaderHandler(BaseHTTPRequestHandler):
                     raise ValueError("source_key and target_ref are required")
                 pin = lib.create_pin(source_key, target_ref, target_move=target_move, note=note)
                 self._send_json({"pin": pin}, status=201)
+            elif path == "/api/guide/recommend":
+                self._guide_recommend(lib, self._read_json_body())
+            elif path.startswith("/api/guide/pick/") and path.endswith("/review"):
+                self._guide_review(lib, path, self._read_json_body())
+            elif path.startswith("/api/guide/pick/") and path.endswith("/approve"):
+                self._guide_transition(lib, path, "approve", self._read_json_body())
+            elif path.startswith("/api/guide/pick/") and path.endswith("/reject"):
+                self._guide_transition(lib, path, "reject", self._read_json_body())
+            elif path == "/api/demo/guide/build":
+                self._demo_guide_build(lib)
             elif path == "/api/demo/pair/start":
                 self._demo_pair_start(lib)
             elif path == "/api/demo/pair/resume":
@@ -251,6 +281,68 @@ class ReaderHandler(BaseHTTPRequestHandler):
         preview = json.loads((lib.draft_session_dir(sid) / "preview.json").read_text("utf-8"))
         self._send_json({"session_id": sid, "preview": preview,
                          "commits": [c.to_dict() for c in result.commits]})
+
+    # ------------------------------------------------------------ guide demo
+    def _guide_recommend(self, lib: Library, body: dict[str, Any]) -> None:
+        profile = CoachProfile.from_dict(body)
+        guide = GuideStore(lib)
+        created = guide.recommend(profile)
+        self._send_json(
+            {"profile": profile.to_dict(),
+             "created": [p.to_dict() for p in created],
+             "picks": [p.to_dict() for p in guide.list_picks()]},
+            status=201,
+        )
+
+    @staticmethod
+    def _guide_pick_id(path: str, suffix: str) -> str:
+        head = path[: -len(suffix)]
+        pick_id = head[len("/api/guide/pick/"):]
+        if not _PICK_RE.fullmatch(pick_id):
+            raise ValueError(f"bad guide pick id {pick_id!r}")
+        return pick_id
+
+    def _guide_review(self, lib: Library, path: str, body: dict[str, Any]) -> None:
+        pick_id = self._guide_pick_id(path, "/review")
+        move_no = int(body.get("move_no"))
+        pick = GuideStore(lib).record_click_review(pick_id, move_no)
+        self._send_json({"pick": pick.to_dict()})
+
+    def _guide_transition(self, lib: Library, path: str, action: str, body: dict[str, Any]) -> None:
+        pick_id = self._guide_pick_id(path, f"/{action}")
+        guide = GuideStore(lib)
+        if action == "approve":
+            pick = guide.approve(pick_id)
+        else:
+            pick = guide.reject(pick_id, note=str(body.get("note", "")))
+        self._send_json({"pick": pick.to_dict(), "catalog": guide.catalog()})
+
+    def _demo_guide_build(self, lib: Library) -> None:
+        """Build the 60-game guide corpus through every named cut, in-process."""
+        from .guide import guide_cut_positions
+
+        corpus = build_guide_corpus()
+        profile = CoachProfile.from_dict(
+            {"name": "web-demo", "opening_keywords": [], "limit": 200}
+        )
+        # Exercise the cut traversal on a throwaway library first.
+        cuts = guide_cut_positions(corpus.stream)
+        run = run_guide_catalog(
+            Library(lib.root.parent / "guide-demo-isolated"),
+            corpus.stream,
+            profile,
+            cuts=cuts[::97],  # representative sample to keep the HTTP call quick
+        )
+        # Then publish the real recommendation into the served store.
+        guide = GuideStore(lib)
+        guide.recommend(profile)
+        self._send_json(
+            {"expected": corpus.expected,
+             "cut_invariant_ok": run.invariant_ok,
+             "cuts_tested": run.cuts_tested,
+             "picks": [p.to_dict() for p in guide.list_picks()]},
+            status=201,
+        )
 
 
 def build_server(store_dir: str | Path, *, host: str = "127.0.0.1", port: int = 8765) -> ReaderServer:

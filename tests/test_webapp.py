@@ -9,7 +9,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from qipu.fixtures import build_special_pair
+from qipu.fixtures import build_guide_corpus, build_special_pair
 from qipu.store import Library
 from qipu.webapp import build_server
 
@@ -181,6 +181,97 @@ class WebReaderTests(unittest.TestCase):
         _, draft = get("/api/draft/web-pair-live")
         self.assertEqual({h["kind"] for h in draft["route_hints"]},
                          {"volume_header", "game_number"})
+
+
+class GuideWebFlowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.store = Path(cls.tmp.name) / "store"
+        Library(cls.store).ingest_bytes(build_guide_corpus().stream)
+        cls.server = build_server(cls.store, host="127.0.0.1", port=0)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(
+            target=cls.server.serve_forever, kwargs={"poll_interval": 0.03}, daemon=True
+        )
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
+        cls.tmp.cleanup()
+
+    def _url(self, path):
+        return f"http://127.0.0.1:{self.port}{path}"
+
+    def get_json(self, path):
+        with urllib.request.urlopen(self._url(path), timeout=15) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def post_json(self, path, payload):
+        req = urllib.request.Request(
+            self._url(path),
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_recommend_review_approve_catalog(self):
+        status, body = self.post_json("/api/guide/recommend", {
+            "name": "web-coach", "opening_keywords": ["中炮"], "difficulty": "中级", "limit": 30,
+        })
+        self.assertEqual(status, 201, body)
+        self.assertTrue(body["created"])
+        pick = body["created"][0]
+        self.assertNotIn(pick["ref"], build_guide_corpus().unfinished_refs)
+        pick_id = pick["pick_id"]
+
+        # Detail endpoint resolves every key-move click to paper coordinates.
+        _, detail = self.get_json(f"/api/guide/pick/{pick_id}")
+        self.assertEqual(len(detail["key_move_clicks"]), len(pick["key_moves"]))
+        self.assertTrue(all(c["paper_page"] is not None for c in detail["key_move_clicks"]))
+
+        # Approval before reviewing all key moves is rejected.
+        status, err = self.post_json(f"/api/guide/pick/{pick_id}/approve", {})
+        self.assertEqual(status, 400, err)
+
+        for n in pick["key_moves"]:
+            status, reviewed = self.post_json(f"/api/guide/pick/{pick_id}/review", {"move_no": n})
+            self.assertEqual(status, 200, reviewed)
+        self.assertEqual(reviewed["pick"]["status"], "reviewed")
+
+        status, approved = self.post_json(f"/api/guide/pick/{pick_id}/approve", {})
+        self.assertEqual(status, 200, approved)
+        self.assertEqual(approved["pick"]["status"], "approved")
+        _, catalog = self.get_json("/api/guide/catalog")
+        self.assertIn(pick["ref"], {e["ref"] for e in catalog["entries"]})
+
+        # Listing honors the status filter.
+        _, listed = self.get_json("/api/guide/picks?status=approved")
+        self.assertIn(pick_id, {p["pick_id"] for p in listed["picks"]})
+
+    def test_reprints_and_unfiltered_recommend(self):
+        status, body = self.post_json("/api/guide/recommend", {"limit": 200})
+        self.assertEqual(status, 201, body)
+        corpus = build_guide_corpus()
+        refs = {p["ref"] for p in body["picks"]}
+        # 54 unique closed bodies; no unfinished game and no reprint ref selected.
+        self.assertEqual(len(refs), 54)
+        self.assertTrue(set(refs).isdisjoint(corpus.unfinished_refs))
+        self.assertTrue(set(refs).isdisjoint(corpus.reprint_refs))
+        groups = [p for p in body["picks"] if p["reprint_refs"]]
+        self.assertEqual(len(groups), 4)
+
+    def test_bad_pick_id_is_400(self):
+        status, err = self.post_json("/api/guide/pick/nope/review", {"move_no": 1})
+        self.assertEqual(status, 400, err)
 
 
 if __name__ == "__main__":

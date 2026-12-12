@@ -22,6 +22,13 @@ from .model import (
     ParseSnapshot,
     SearchHit,
     VolumeRecord,
+    CoachProfile,
+    GuidePick,
+    DIFFICULTY_BANDS,
+    PICK_RECOMMENDED,
+    PICK_REVIEWED,
+    PICK_APPROVED,
+    PICK_REJECTED,
     ref_for,
     parse_ref,
     draft_key,
@@ -44,6 +51,7 @@ from .grammar import (
 )
 from .parser import IncrementalParser, parse_all, canonical_signature, check_chunk_cuts
 from .store import Library, IngestSession, IngestResult
+from .guide import GuideStore, body_fingerprint, run_guide_catalog, guide_cut_positions
 from .errors import QipuError, FormatError, DigestMismatch, VolumeConflict, UnknownRef, DraftIsolationError
 
 __all__ = [
@@ -54,6 +62,13 @@ __all__ = [
     "ParseSnapshot",
     "SearchHit",
     "VolumeRecord",
+    "CoachProfile",
+    "GuidePick",
+    "DIFFICULTY_BANDS",
+    "PICK_RECOMMENDED",
+    "PICK_REVIEWED",
+    "PICK_APPROVED",
+    "PICK_REJECTED",
     "ref_for",
     "parse_ref",
     "draft_key",
@@ -78,6 +93,10 @@ __all__ = [
     "Library",
     "IngestSession",
     "IngestResult",
+    "GuideStore",
+    "body_fingerprint",
+    "run_guide_catalog",
+    "guide_cut_positions",
     "QipuError",
     "FormatError",
     "DigestMismatch",

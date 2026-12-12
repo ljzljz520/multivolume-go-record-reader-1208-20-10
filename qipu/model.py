@@ -208,6 +208,88 @@ class CommitReport:
         return asdict(self)
 
 
+# ------------------------------------------------------------- guide (导读)
+DIFFICULTY_BANDS: dict[str, tuple[int, int]] = {
+    # 难度以实谱手数分档，区间为闭区间；None 表示不限。
+    "入门": (0, 12),
+    "中级": (13, 22),
+    "高级": (23, 32),
+    "名局": (33, 10**9),
+}
+
+PICK_RECOMMENDED = "recommended"   # 助手荐局，等待编辑复核
+PICK_REVIEWED = "reviewed"         # 编辑已点回全部关键手
+PICK_APPROVED = "approved"         # 批准入册
+PICK_REJECTED = "rejected"         # 驳回，不入册
+
+
+@dataclass
+class CoachProfile:
+    """教练定的导读口径：布局关键词（AND）+ 难度手数区间。"""
+    name: str = "default"
+    opening_keywords: list[str] = field(default_factory=list)
+    min_moves: int | None = None
+    max_moves: int | None = None
+    difficulty: str = ""
+    limit: int = 30
+
+    def __post_init__(self) -> None:
+        if self.difficulty:
+            if self.difficulty not in DIFFICULTY_BANDS:
+                raise ValueError(
+                    f"unknown difficulty {self.difficulty!r}; choose from {sorted(DIFFICULTY_BANDS)}"
+                )
+            band_lo, band_hi = DIFFICULTY_BANDS[self.difficulty]
+            if self.min_moves is None:
+                self.min_moves = band_lo
+            if self.max_moves is None:
+                self.max_moves = band_hi
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "CoachProfile":
+        keywords = data.get("opening_keywords") or []
+        if isinstance(keywords, str):
+            keywords = [k for k in keywords.split() if k]
+        return cls(
+            name=str(data.get("name", "default")),
+            opening_keywords=[str(k) for k in keywords],
+            min_moves=None if data.get("min_moves") is None else int(data["min_moves"]),
+            max_moves=None if data.get("max_moves") is None else int(data["max_moves"]),
+            difficulty=str(data.get("difficulty", "") or "").strip(),
+            limit=int(data.get("limit", 30) or 30),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class GuidePick:
+    pick_id: str
+    ref: str
+    fingerprint: str
+    volume_no: int
+    game_no: int
+    paper_page: int | None
+    red: str
+    black: str
+    result: str
+    move_count: int
+    difficulty: str
+    opening_keywords: list[str]
+    key_moves: list[int]
+    reprint_refs: list[str]
+    status: str = PICK_RECOMMENDED
+    reviewed_moves: list[int] = field(default_factory=list)
+    coach: str = "default"
+    created_at: str = ""
+    updated_at: str = ""
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 @dataclass
 class ParseSnapshot:
     total_bytes: int

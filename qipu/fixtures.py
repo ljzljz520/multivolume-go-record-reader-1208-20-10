@@ -277,3 +277,242 @@ def _random_moves(count: int, *, seed: int) -> list[tuple[str, str | None]]:
         text = MOVE_POOL[(seed + i * 7 + rng.randrange(5)) % len(MOVE_POOL)]
         moves.append((text, None))
     return moves
+
+
+# ------------------------------------------------------------- guide corpus
+# Distinct opening lines the coach can filter on; each starts with a
+# recognizable 布局 name embedded in the move texts.
+OPENING_ZHONGPAO = "中炮"
+OPENING_PINGFENG = "屏风马"
+OPENING_XIANREN = "仙人指路"
+
+GUIDE_OPENINGS: dict[str, list[str]] = {
+    OPENING_ZHONGPAO: ["炮二平五", "马8进7", "车一平二", "车9平8", "炮八平七"],
+    OPENING_PINGFENG: ["马二进三", "马8进7", "兵三进一", "马2进3", "车一平二"],
+    OPENING_XIANREN: ["兵七进一", "炮2平3", "马八进九", "马2进1", "车九平八"],
+}
+
+# Difficulty bands drive the move counts so every 难度 is represented.
+GUIDE_BAND_COUNTS = {"入门": 10, "中级": 18, "高级": 28, "名局": 40}
+
+GUIDE_RED_PLAYERS = ["陈大同", "王铁山", "李青松", "赵观澜", "孙明远", "周砚秋", "钱观澜"]
+GUIDE_BLACK_PLAYERS = ["林静", "吴承宇", "郑百川", "冯守拙", "褚连山", "卫长青", "蒋远山"]
+
+
+@dataclass
+class GuideCorpus:
+    stream: bytes
+    volume_count: int
+    total_game_headers: int          # GAME records written (includes unfinished)
+    closed_game_count: int           # games that carry ENDGAME
+    unfinished_refs: list[str]       # paper coords without ENDGAME
+    reprint_refs: list[str]          # later printings of an earlier game body
+    canonical_refs: list[str]        # unique body fingerprints, first printing
+    opening_refs: dict[str, list[str]]
+    expected: dict
+
+
+def _guide_moves(opening: str, total: int, *, seed: int) -> list[tuple[str, str | None]]:
+    rng = random.Random(seed)
+    head = [(text, None) for text in GUIDE_OPENINGS[opening]]
+    # Keep the finished game inside the requested move-count band even when the
+    # opening line itself is long (e.g. five named opening moves).
+    if len(head) >= total:
+        return head[:total]
+    tail = [(MOVE_POOL[rng.randrange(len(MOVE_POOL))], None) for _ in range(total - len(head))]
+    return head + tail
+
+
+def _guide_game(
+    game_no: int, page: int, red: str, black: str, opening: str, total_moves: int,
+    *, seed: int, result: str = "红胜", event: str = "名局导读样谱", closed: bool = True,
+) -> bytes:
+    moves = _guide_moves(opening, total_moves, seed=seed)
+    out = build_game_header(game_no, page=page, red=red, black=black,
+                            result=result if closed else "", date="1990-05-04", event=event)
+    for n, (text, coord) in enumerate(moves, start=1):
+        out += build_move(n, text, coord)
+    out += build_comment(f"{opening}布局导读样局，第{game_no}局。")
+    if closed:
+        out += build_endgame()
+    return out
+
+
+def build_guide_corpus() -> GuideCorpus:
+    """Six volumes / ten GAME headers each = 60 records.
+
+    Layout:
+      * volumes 1-5 hold ten *closed* games each (50 finished games);
+      * volume 6 reprints four earlier games (same body, new paper coordinate),
+        adds four fresh closed games and leaves its last two games without an
+        ENDGAME (the 待补尾局 / unfinished drafts);
+      * every opening and every difficulty band is represented.
+    """
+    openings = list(GUIDE_OPENINGS)
+    bands = list(GUIDE_BAND_COUNTS)
+    stream = build_stream_magic()
+    headers = 0
+    closed = 0
+    unfinished_refs: list[str] = []
+    reprint_refs: list[str] = []
+    canonical_refs: list[str] = []
+    opening_refs: dict[str, list[str]] = {name: [] for name in openings}
+    # Keep the generated (red, black, opening, moves, comment) per canonical ref
+    # so reprints reproduce the body byte-for-byte.
+    body_cache: dict[str, bytes] = {}
+
+    def page_for(v: int, g: int) -> int:
+        return 1 + (v - 1) * 60 + g * 4
+
+    for v in range(1, 6):
+        header = build_volume_header(v, page0=1 + (v - 1) * 60, page1=v * 60,
+                                     title=f"名局导读·第{v}卷")
+        body = b""
+        for g in range(1, 11):
+            opening = openings[(v + g) % len(openings)]
+            band = bands[(v * 2 + g) % len(bands)]
+            total = GUIDE_BAND_COUNTS[band]  # fixed counts keep every game inside its band
+            red = GUIDE_RED_PLAYERS[(v + g) % len(GUIDE_RED_PLAYERS)]
+            black = GUIDE_BLACK_PLAYERS[(v * 3 + g) % len(GUIDE_BLACK_PLAYERS)]
+            ref = ref_for_guide(v, g)
+            game_bytes = _guide_game(g, page_for(v, g), red, black, opening, total,
+                                     seed=7000 + v * 100 + g)
+            body_cache[ref] = game_bytes
+            body += game_bytes
+            headers += 1
+            closed += 1
+            canonical_refs.append(ref)
+            opening_refs[opening].append(ref)
+        segment, frame = _finish_volume(header, body, volume_no=v, next_volume=v + 1, seq=v)
+        stream += segment + frame
+
+    # Volume 6: 4 reprints + 4 fresh closed + 2 unfinished.
+    v = 6
+    header = build_volume_header(v, page0=301, page1=360, title="名局导读·第6卷")
+    body = b""
+    reprint_sources = [ref_for_guide(1, 1), ref_for_guide(2, 3), ref_for_guide(3, 5), ref_for_guide(4, 2)]
+    for idx, src in enumerate(reprint_sources, start=1):
+        g = idx
+        # Rebuild the same body but under volume 6's numbering/page: the moves,
+        # players and comment (the fingerprint inputs) stay identical.
+        src_header_line, rest = body_cache[src].split(b"\n", 1)
+        new_header = build_game_header(g, page=page_for(v, g),
+                                       red=_kv(src_header_line, "red"),
+                                       black=_kv(src_header_line, "black"),
+                                       result=_kv(src_header_line, "result"),
+                                       date=_kv(src_header_line, "date"),
+                                       event=_kv(src_header_line, "event"))
+        body += new_header + rest
+        headers += 1
+        closed += 1
+        reprint_refs.append(ref_for_guide(v, g))
+
+    for g in range(5, 9):  # four fresh closed games
+        opening = openings[g % len(openings)]
+        band = bands[g % len(bands)]
+        total = GUIDE_BAND_COUNTS[band]
+        red = GUIDE_RED_PLAYERS[g % len(GUIDE_RED_PLAYERS)]
+        black = GUIDE_BLACK_PLAYERS[(g + 2) % len(GUIDE_BLACK_PLAYERS)]
+        ref = ref_for_guide(v, g)
+        game_bytes = _guide_game(g, page_for(v, g), red, black, opening, total,
+                                 seed=9000 + g)
+        body_cache[ref] = game_bytes
+        body += game_bytes
+        headers += 1
+        closed += 1
+        canonical_refs.append(ref)
+        opening_refs[opening].append(ref)
+
+    for g in (9, 10):  # two unfinished tail games: no ENDGAME
+        opening = openings[g % len(openings)]
+        red = GUIDE_RED_PLAYERS[g % len(GUIDE_RED_PLAYERS)]
+        black = GUIDE_BLACK_PLAYERS[(g + 1) % len(GUIDE_BLACK_PLAYERS)]
+        game_bytes = _guide_game(g, page_for(v, g), red, black, opening, 16,
+                                 seed=9500 + g, closed=False)
+        body += game_bytes
+        headers += 1
+        unfinished_refs.append(ref_for_guide(v, g))
+
+    segment, frame = _finish_volume(header, body, volume_no=v, next_volume=v + 1, seq=v)
+    stream += segment + frame
+
+    expected = {
+        "volumes": [1, 2, 3, 4, 5, 6],
+        "total_game_headers": 60,
+        "closed_game_count": 58,
+        "unfinished_refs": unfinished_refs,
+        "reprint_refs": reprint_refs,
+        "reprint_sources": reprint_sources,
+        "canonical_count": len(canonical_refs),
+        "unique_body_count": len(canonical_refs),  # reprints collapse onto these
+        "openings": opening_refs,
+    }
+    return GuideCorpus(
+        stream=stream,
+        volume_count=6,
+        total_game_headers=headers,
+        closed_game_count=closed,
+        unfinished_refs=unfinished_refs,
+        reprint_refs=reprint_refs,
+        canonical_refs=canonical_refs,
+        opening_refs=opening_refs,
+        expected=expected,
+    )
+
+
+def ref_for_guide(v: int, g: int) -> str:
+    return f"v{v:04d}-g{g:04d}"
+
+
+def generate_large_guide_corpus(path: str | Path, *, games: int = 120_000,
+                                volumes: int = 12, moves_per_game: int = 20) -> dict:
+    """Write a deterministic multi-volume corpus of ~``games`` closed games.
+
+    Used for the headline search target: four cores returning the first 30 hits
+    from 120k games in under 1.6 seconds.  Every game is closed (carries
+    ENDGAME) so all of them participate in search and recommendation.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    per_volume = games // volumes
+    remainder = games - per_volume * volumes
+    rng = random.Random(20260101)
+    openings = list(GUIDE_OPENINGS)
+    written = 0
+    game_total = 0
+    with path.open("wb") as fh:
+        fh.write(build_stream_magic())
+        for v in range(1, volumes + 1):
+            count = per_volume + (1 if v <= remainder else 0)
+            header = build_volume_header(
+                v, page0=1 + (v - 1) * 50_000, page1=v * 50_000,
+                title=f"十二万卷性能语料·第{v}卷",
+            )
+            segment = bytearray(header)
+            for g in range(1, count + 1):
+                opening = openings[(v + g) % len(openings)]
+                red = GUIDE_RED_PLAYERS[rng.randrange(len(GUIDE_RED_PLAYERS))]
+                black = GUIDE_BLACK_PLAYERS[rng.randrange(len(GUIDE_BLACK_PLAYERS))]
+                n_moves = moves_per_game + rng.randrange(0, 8)
+                moves = _guide_moves(opening, n_moves, seed=30_000 + v * 100_000 + g)
+                gb = _guide_game(
+                    g, page=1 + (g % 40_000), red=red, black=black,
+                    opening=opening, total_moves=n_moves, seed=30_000 + v * 100_000 + g,
+                    result=RESULTS[g % 3], event="性能语料十二万卷",
+                )
+                # _guide_game already builds the move list deterministically.
+                segment += gb
+                game_total += 1
+            frame = build_boundary_frame(
+                volume_no=v, next_volume=v + 1, seq=v,
+                digest=sha256_hex(bytes(segment)), length=len(segment),
+            )
+            fh.write(bytes(segment) + frame)
+            written += len(segment) + len(frame)
+    return {"path": str(path), "bytes": written, "games": game_total, "volumes": volumes}
+
+
+def _kv(header_line: bytes, key: str) -> str:
+    from .grammar import parse_kv_line
+    fields = parse_kv_line(header_line + b"\n", b"@QV/GAME")
+    return fields.get(key, "")

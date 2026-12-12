@@ -25,6 +25,7 @@ import re
 import sqlite3
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,8 +36,13 @@ from .model import (
     ClickTarget,
     CommitReport,
     GameRecord,
+    GuidePick,
     Move,
     ParseSnapshot,
+    PICK_APPROVED,
+    PICK_RECOMMENDED,
+    PICK_REJECTED,
+    PICK_REVIEWED,
     SearchHit,
     VolumeRecord,
     draft_key,
@@ -44,6 +50,12 @@ from .model import (
     ref_for,
 )
 from .parser import IncrementalParser
+
+
+def _guide_helpers():
+    # Lazy import: qipu.guide imports symbols back from this module.
+    from . import guide
+    return guide
 
 
 SCHEMA = """
@@ -75,11 +87,13 @@ CREATE TABLE IF NOT EXISTS games (
     end_offset       INTEGER NOT NULL,
     body_file        TEXT NOT NULL,
     content_sha      TEXT NOT NULL,
+    closed           INTEGER NOT NULL DEFAULT 1,
     search_text      TEXT NOT NULL,
     UNIQUE(volume_no, g)
 );
 CREATE INDEX IF NOT EXISTS idx_games_volume ON games(volume_no);
 CREATE INDEX IF NOT EXISTS idx_games_page ON games(page);
+CREATE INDEX IF NOT EXISTS idx_games_closed ON games(closed);
 CREATE TABLE IF NOT EXISTS moves (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
     ref     TEXT NOT NULL,
@@ -102,7 +116,41 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS guide_picks (
+    pick_id          TEXT PRIMARY KEY,
+    ref              TEXT NOT NULL UNIQUE,
+    fingerprint      TEXT NOT NULL,
+    volume_no        INTEGER NOT NULL,
+    game_no          INTEGER NOT NULL,
+    paper_page       INTEGER,
+    red              TEXT NOT NULL DEFAULT '',
+    black            TEXT NOT NULL DEFAULT '',
+    result           TEXT NOT NULL DEFAULT '',
+    move_count       INTEGER NOT NULL,
+    difficulty       TEXT NOT NULL DEFAULT '',
+    opening_keywords TEXT NOT NULL DEFAULT '[]',
+    key_moves        TEXT NOT NULL DEFAULT '[]',
+    reprint_refs     TEXT NOT NULL DEFAULT '[]',
+    status           TEXT NOT NULL DEFAULT 'recommended',
+    reviewed_moves   TEXT NOT NULL DEFAULT '[]',
+    coach            TEXT NOT NULL DEFAULT 'default',
+    note             TEXT NOT NULL DEFAULT '',
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_guide_fp ON guide_picks(fingerprint);
+CREATE INDEX IF NOT EXISTS idx_guide_status ON guide_picks(status);
+CREATE INDEX IF NOT EXISTS idx_guide_volume ON guide_picks(volume_no);
 """
+
+# FTS5 trigram tables keep their own text copy (synchronously maintained on
+# commit) so substring search never full-scans the million-row moves table.
+_FTS_SCHEMA = [
+    "CREATE VIRTUAL TABLE IF NOT EXISTS games_fts USING fts5("
+    "ref UNINDEXED, volume_no UNINDEXED, search_text, tokenize='trigram')",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS moves_fts USING fts5("
+    "ref UNINDEXED, n UNINDEXED, text, tokenize='trigram')",
+]
 
 
 def utc_now() -> str:
@@ -136,13 +184,21 @@ class IngestResult:
 class Library:
     """A persisted multi-volume library rooted at ``store_dir``."""
 
-    def __init__(self, store_dir: str | os.PathLike[str], *, initialize: bool = True) -> None:
+    def __init__(self, store_dir: str | os.PathLike[str], *, initialize: bool = True,
+                 search_workers: int | None = None) -> None:
         self.root = Path(store_dir)
         self.volume_index_dir = self.root / "volume-index"
         self.games_dir = self.root / "games"
         self.draft_dir = self.root / "draft"
         self.db_path = self.root / "index.sqlite"
         self._write_lock = threading.RLock()
+        if search_workers is None:
+            try:
+                search_workers = min(4, max(1, os.cpu_count() or 1))
+            except NotImplementedError:
+                search_workers = 1
+        self.search_workers = max(1, int(search_workers))
+        self._volume_title_cache: dict[int, str] | None = None
         if initialize:
             self.root.mkdir(parents=True, exist_ok=True)
             self.volume_index_dir.mkdir(parents=True, exist_ok=True)
@@ -164,6 +220,29 @@ class Library:
     def _init_db(self) -> None:
         with self._connect() as con:
             con.executescript(SCHEMA)
+            self._migrate_columns(con)
+            for stmt in _FTS_SCHEMA:
+                con.execute(stmt)
+            self._backfill_fts(con)
+
+    def _migrate_columns(self, con: sqlite3.Connection) -> None:
+        """Upgrade pre-guide stores in place without touching committed bytes."""
+        cols = {r["name"] for r in con.execute("PRAGMA table_info(games)")}
+        if "closed" not in cols:
+            con.execute("ALTER TABLE games ADD COLUMN closed INTEGER NOT NULL DEFAULT 1")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_games_closed ON games(closed)")
+
+    def _backfill_fts(self, con: sqlite3.Connection) -> None:
+        """Populate FTS tables once for stores created before they existed."""
+        if con.execute("SELECT COUNT(*) FROM games_fts").fetchone()[0] == 0:
+            con.execute(
+                "INSERT INTO games_fts(ref, volume_no, search_text) "
+                "SELECT ref, volume_no, search_text FROM games"
+            )
+        if con.execute("SELECT COUNT(*) FROM moves_fts").fetchone()[0] == 0:
+            con.execute(
+                "INSERT INTO moves_fts(ref, n, text) SELECT ref, n, text FROM moves"
+            )
 
     # ------------------------------------------------------------- ingestion
     def ingest_bytes(self, data: bytes, *, source: str = "memory", session_id: str | None = None) -> IngestResult:
@@ -202,6 +281,7 @@ class Library:
         index_name = vol.index_file
         index_path = self.volume_index_dir / index_name
         refs = [game.ref for game in vol.games]
+        self._volume_title_cache = None  # force refresh on next search
 
         with self._write_lock, self._connect() as con:
             row = con.execute("SELECT segment_sha, index_file FROM volumes WHERE volume_no=?", (vol.v,)).fetchone()
@@ -249,18 +329,26 @@ class Library:
                 )
                 con.execute(
                     "INSERT INTO games(ref,volume_no,g,page,red,black,result,date,event,move_count,"
-                    "first_move_offset,start_offset,end_offset,body_file,content_sha,search_text) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "first_move_offset,start_offset,end_offset,body_file,content_sha,closed,search_text) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         game.ref, vol.v, game.g, game.page, game.red, game.black, game.result,
                         game.date, game.event, game.move_count, game.first_move_offset,
                         game.start_offset, game.end_offset, f"games/{game.ref}.json",
-                        game.content_sha, search_text,
+                        game.content_sha, 1 if game.closed else 0, search_text,
                     ),
                 )
                 con.executemany(
                     "INSERT INTO moves(ref,n,text,coord,offset) VALUES(?,?,?,?,?)",
                     [(game.ref, m.n, m.text, m.coord, m.offset) for m in game.moves],
+                )
+                con.execute(
+                    "INSERT INTO games_fts(ref, volume_no, search_text) VALUES(?,?,?)",
+                    (game.ref, vol.v, search_text),
+                )
+                con.executemany(
+                    "INSERT INTO moves_fts(ref, n, text) VALUES(?,?,?)",
+                    [(game.ref, m.n, m.text) for m in game.moves],
                 )
             con.commit()
 
@@ -362,83 +450,174 @@ class Library:
             result=game.result,
         )
 
-    def search(self, query: str, *, limit: int = 50) -> list[SearchHit]:
+    def search(self, query: str, *, limit: int = 50, workers: int | None = None) -> list[SearchHit]:
+        """Paper-coordinate search over *closed* games only.
+
+        Substring matching uses the FTS5 trigram index (LIKE fallback for
+        sub-trigram tokens).  All token ANDs and the page LIMIT are pushed into
+        SQL so Python never materializes the full (multi-million row) match set;
+        large stores fan the query out across ``workers`` connections by volume.
+        """
         q = (query or "").strip()
         if not q:
             return []
         raw_tokens = [t for t in re.split(r"\s+", q) if t]
         tokens = [normalize_text(t) for t in raw_tokens] or [normalize_text(q)]
-        with self._connect() as con:
-            volumes = {r["volume_no"]: dict(r) for r in con.execute("SELECT * FROM volumes")}
-            hits: dict[tuple[str, int, str], SearchHit] = {}
+        workers = self.search_workers if workers is None else max(1, int(workers))
+        if workers <= 1:
+            return self._search_shard(tokens, limit, None, None)
+        volume_count = len(self.list_volumes())
+        shards = min(workers, max(1, volume_count))
+        if shards <= 1:
+            return self._search_shard(tokens, limit, None, None)
 
-            # Move-level anchors: every token must be a substring of the move text.
-            candidate_keys: set[tuple[str, int]] | None = None
-            token_move_rows: dict[str, list[sqlite3.Row]] = {}
-            for tok in tokens:
-                rows = con.execute(
-                    "SELECT m.ref AS ref, m.n AS n, m.text AS text, m.coord AS coord, m.offset AS offset, "
-                    "g.volume_no AS volume_no, g.page AS page, g.g AS game_no, g.red AS red, g.black AS black "
-                    "FROM moves m JOIN games g ON g.ref=m.ref WHERE m.text LIKE ? ESCAPE '\\'",
-                    (f"%{_like_escape(tok)}%",),
-                ).fetchall()
-                token_move_rows[tok] = rows
-                keys = {(r["ref"], r["n"]) for r in rows}
-                candidate_keys = keys if candidate_keys is None else candidate_keys & keys
-            if candidate_keys:
-                index_by_key = {(r["ref"], r["n"]): r for rows in token_move_rows.values() for r in rows}
-                for key in sorted(candidate_keys):
-                    r = index_by_key[key]
-                    vol = volumes.get(r["volume_no"], {})
-                    text = r["text"]
-                    norm = normalize_text(text)
-                    score = 0
-                    if norm == tokens[0]:
-                        score = 100
-                    elif norm.startswith(tokens[0]):
-                        score = 80
-                    elif tokens[0] in norm:
-                        score = 60
-                    hits[(r["ref"], r["n"], "move")] = SearchHit(
-                        kind="move", ref=r["ref"], volume_no=r["volume_no"],
-                        volume_title=vol.get("title", f"卷{r['volume_no']}"),
-                        page=r["page"], game_no=r["game_no"], red=r["red"], black=r["black"],
-                        move_no=r["n"], move_text=text, offset=r["offset"],
-                        snippet=f"第{r['n']}手 {text}", score=score,
-                    )
+        def run(shard: int) -> list[SearchHit]:
+            con = self._connect()
+            try:
+                return self._search_shard(tokens, limit, shard, shards, con=con)
+            finally:
+                con.close()
 
-            # Game / commentary / player-name level matches (anchor at first move).
-            game_rows_by_token: list[list[sqlite3.Row]] = []
-            game_keys: set[str] | None = None
-            for tok in tokens:
-                rows = con.execute(
-                    "SELECT g.*, v.title AS volume_title FROM games g JOIN volumes v ON v.volume_no=g.volume_no "
-                    "WHERE g.search_text LIKE ? ESCAPE '\\'",
-                    (f"%{_like_escape(tok)}%",),
-                ).fetchall()
-                game_rows_by_token.append(rows)
-                keys = {r["ref"] for r in rows}
-                game_keys = keys if game_keys is None else game_keys & keys
-            if game_keys:
-                representative = {r["ref"]: r for rows in game_rows_by_token for r in rows}
-                for ref in sorted(game_keys):
-                    r = representative[ref]
-                    snippet, field_name = _snippet_for(r["search_text"], tokens[0], r)
-                    hits.setdefault(
-                        (r["ref"], 1, "game"),
-                        SearchHit(
-                            kind="game", ref=r["ref"], volume_no=r["volume_no"],
-                            volume_title=r["volume_title"], page=r["page"], game_no=r["g"],
-                            red=r["red"], black=r["black"], move_no=1,
-                            move_text="", snippet=f"{field_name}: {snippet}", score=40,
-                        ),
-                    )
-
+        with ThreadPoolExecutor(max_workers=shards) as pool:
+            parts = list(pool.map(run, range(shards)))
+        merged: dict[tuple[str, int, str], SearchHit] = {}
+        for part in parts:
+            for hit in part:
+                merged.setdefault((hit.ref, hit.move_no, hit.kind), hit)
         ordered = sorted(
-            hits.values(),
+            merged.values(),
             key=lambda h: (h.volume_no, h.game_no, h.move_no, 0 if h.kind == "move" else 1, -h.score),
         )
         return ordered[:limit]
+
+    def _title_cache(self, con: sqlite3.Connection) -> dict[int, str]:
+        # Volume titles are immutable once committed; cache at library level.
+        if self._volume_title_cache is None:
+            self._volume_title_cache = {
+                r["volume_no"]: r["title"]
+                for r in con.execute("SELECT volume_no, title FROM volumes")
+            }
+        return self._volume_title_cache
+
+    def _search_shard(
+        self,
+        tokens: list[str],
+        limit: int,
+        shard: int | None,
+        shard_count: int | None,
+        *,
+        con: sqlite3.Connection | None = None,
+    ) -> list[SearchHit]:
+        own_con = con is None
+        con = con or self._connect()
+        try:
+            titles = self._title_cache(con)
+            shard_clause = ""
+            shard_args: tuple[Any, ...] = ()
+            if shard_count and shard is not None:
+                shard_clause = " AND g.volume_no % ? = ?"
+                shard_args = (shard_count, shard)
+            hits: dict[tuple[str, int, str], SearchHit] = {}
+
+            # Move-level anchors: every token must occur in the move text.
+            move_rows = self._fts_move_rows(con, tokens, shard_clause, shard_args, limit)
+            for r in move_rows:
+                text = r["text"]
+                norm = normalize_text(text)
+                if norm == tokens[0]:
+                    score = 100
+                elif norm.startswith(tokens[0]):
+                    score = 80
+                else:
+                    score = 60
+                hits[(r["ref"], r["n"], "move")] = SearchHit(
+                    kind="move", ref=r["ref"], volume_no=r["volume_no"],
+                    volume_title=titles.get(r["volume_no"], f"卷{r['volume_no']}"),
+                    page=r["page"], game_no=r["game_no"], red=r["red"], black=r["black"],
+                    move_no=r["n"], move_text=text, offset=r["offset"],
+                    snippet=f"第{r['n']}手 {text}", score=score,
+                )
+
+            # Game / commentary / player-name matches (anchor at first move).
+            for r in self._fts_game_rows(con, tokens, shard_clause, shard_args, limit):
+                key = (r["ref"], 1, "game")
+                if key in hits:
+                    continue
+                snippet, field_name = _snippet_for(r["search_text"], tokens[0], r)
+                hits[key] = SearchHit(
+                    kind="game", ref=r["ref"], volume_no=r["volume_no"],
+                    volume_title=r["volume_title"], page=r["page"], game_no=r["g"],
+                    red=r["red"], black=r["black"], move_no=1,
+                    move_text="", snippet=f"{field_name}: {snippet}", score=40,
+                )
+
+            ordered = sorted(
+                hits.values(),
+                key=lambda h: (h.volume_no, h.game_no, h.move_no, 0 if h.kind == "move" else 1, -h.score),
+            )
+            return ordered[:limit]
+        finally:
+            if own_con:
+                con.close()
+
+    @staticmethod
+    def _fts_match(token: str) -> str:
+        # FTS5 string literal: wrap in double quotes and double embedded quotes.
+        return '"' + token.replace('"', '""') + '"'
+
+    def _fts_where(self, fts_table: str, outer: str, tokens: list[str]) -> tuple[str, list[Any]]:
+        """AND-combined FTS MATCH, or per-token LIKE for sub-trigram tokens."""
+        long_tokens = [t for t in tokens if len(t) >= 3]
+        short_tokens = [t for t in tokens if len(t) < 3]
+        clauses: list[str] = []
+        args: list[Any] = []
+        if long_tokens:
+            match_expr = " AND ".join(self._fts_match(t) for t in long_tokens)
+            clauses.append(
+                f"{outer}.rowid IN (SELECT rowid FROM {fts_table} WHERE {fts_table} MATCH ?)"
+            )
+            args.append(match_expr)
+        for tok in short_tokens:
+            if fts_table == "moves_fts":
+                clauses.append("m.text LIKE ? ESCAPE '\\'")
+            else:
+                clauses.append("g.search_text LIKE ? ESCAPE '\\'")
+            args.append(f"%{_like_escape(tok)}%")
+        return (" AND " + " AND ".join(clauses)) if clauses else "", args
+
+    def _fts_move_rows(
+        self,
+        con: sqlite3.Connection,
+        tokens: list[str],
+        shard_clause: str,
+        shard_args: tuple[Any, ...],
+        limit: int,
+    ) -> list[sqlite3.Row]:
+        fts_where, fts_args = self._fts_where("moves_fts", "m", tokens)
+        sql = (
+            "SELECT m.ref AS ref, m.n AS n, m.text AS text, m.coord AS coord, m.offset AS offset, "
+            "g.volume_no AS volume_no, g.page AS page, g.g AS game_no, g.red AS red, g.black AS black "
+            "FROM moves m JOIN games g ON g.ref=m.ref WHERE g.closed=1"
+            + shard_clause + fts_where
+            + " ORDER BY g.volume_no, g.g, m.n LIMIT ?"
+        )
+        return con.execute(sql, (*shard_args, *fts_args, limit)).fetchall()
+
+    def _fts_game_rows(
+        self,
+        con: sqlite3.Connection,
+        tokens: list[str],
+        shard_clause: str,
+        shard_args: tuple[Any, ...],
+        limit: int,
+    ) -> list[sqlite3.Row]:
+        fts_where, fts_args = self._fts_where("games_fts", "g", tokens)
+        sql = (
+            "SELECT g.*, v.title AS volume_title FROM games g JOIN volumes v ON v.volume_no=g.volume_no "
+            "WHERE g.closed=1" + shard_clause + fts_where
+            + " ORDER BY g.volume_no, g.g LIMIT ?"
+        )
+        return con.execute(sql, (*shard_args, *fts_args, limit)).fetchall()
 
     def compare_openings(self, ref_a: str, ref_b: str) -> dict[str, Any]:
         """Aligned move-by-move comparison of two committed games."""
