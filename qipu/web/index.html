@@ -1,0 +1,803 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>分卷棋谱阅读器 · qipu-stream/1</title>
+<style>
+  :root {
+    --bg: #ece7dc;
+    --panel: #fbf8f1;
+    --ink: #2b2620;
+    --muted: #7c7264;
+    --line: #ddd3c0;
+    --accent: #8a4b1f;
+    --accent-soft: #f3e6d6;
+    --red: #b3261e;
+    --green: #1e7a46;
+    --amber: #b45309;
+    --blue: #1d4ed8;
+    --danger-bg: #fdecec;
+    --warn-bg: #fff4e0;
+    --ok-bg: #e7f6ec;
+    --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    --serif: "Noto Serif SC", "Songti SC", "STSong", "SimSun", serif;
+    --sans: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font-family: var(--sans);
+    color: var(--ink);
+    background: var(--bg);
+    font-size: 14px;
+  }
+  button { font-family: inherit; font-size: 13px; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  code { font-family: var(--mono); font-size: 12px; background: #f0eade; padding: 1px 5px; border-radius: 4px; }
+  .topbar {
+    height: 54px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 18px; background: #2f2a23; color: #f5efe2;
+    border-bottom: 3px solid var(--accent);
+  }
+  .brand { font-family: var(--serif); font-size: 19px; font-weight: 700; letter-spacing: 2px; }
+  .brand .sub { font-family: var(--mono); font-size: 11px; color: #cbb998; margin-left: 12px; letter-spacing: 0; }
+  .status { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #d8cdb6; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #9a9080; display: inline-block; }
+  .dot.ok { background: #4ade80; box-shadow: 0 0 6px #4ade80; }
+  .dot.err { background: #f87171; }
+  .layout {
+    display: grid; grid-template-columns: 330px minmax(0, 1fr) 410px;
+    gap: 10px; padding: 10px; height: calc(100vh - 54px);
+  }
+  .pane {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    overflow-y: auto; padding: 12px; min-height: 0;
+    box-shadow: 0 1px 3px rgba(60, 45, 20, .08);
+  }
+  .pane-head { display: flex; align-items: center; justify-content: space-between; margin: 4px 2px 8px; }
+  .pane-head h2 { font-family: var(--serif); font-size: 16px; margin: 0; letter-spacing: 2px; color: var(--accent); }
+  .pane-head button, .draft-actions button {
+    border: 1px solid var(--line); background: #fff; border-radius: 6px; padding: 4px 10px; color: var(--accent);
+  }
+  .pane-head button:hover, .draft-actions button:hover { background: var(--accent-soft); }
+  .placeholder, .dim { color: var(--muted); font-size: 12.5px; line-height: 1.7; }
+  .hidden { display: none !important; }
+
+  /* ---------------------------------------------------------- tree */
+  .vol-block { border: 1px solid var(--line); border-radius: 8px; margin-bottom: 8px; background: #fff; overflow: hidden; }
+  .vol-row {
+    width: 100%; text-align: left; border: 0; background: transparent; padding: 9px 10px;
+    display: grid; grid-template-columns: 16px 1fr; gap: 2px 6px; align-items: baseline;
+  }
+  .vol-row:hover { background: var(--accent-soft); }
+  .caret { color: var(--accent); font-size: 11px; }
+  .vol-title { font-family: var(--serif); font-weight: 700; font-size: 14px; }
+  .vol-meta { grid-column: 2; color: var(--muted); font-size: 11.5px; }
+  .game-list { border-top: 1px dashed var(--line); }
+  .game-row {
+    width: 100%; display: grid; grid-template-columns: 42px 44px 1fr auto; gap: 6px;
+    align-items: center; text-align: left; border: 0; border-bottom: 1px solid #f0eade; background: #fdfbf6; padding: 7px 10px;
+  }
+  .game-row:last-child { border-bottom: 0; }
+  .game-row:hover { background: var(--accent-soft); }
+  .game-row.active { background: #f6e2c8; box-shadow: inset 3px 0 0 var(--accent); }
+  .gr-no { font-weight: 700; color: var(--accent); font-size: 12.5px; }
+  .gr-page { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .gr-players { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gr-moves { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+
+  /* ---------------------------------------------------------- pins */
+  .pin-composer { border: 1px solid var(--line); border-radius: 8px; background: #fff; padding: 9px; margin-bottom: 10px; }
+  .pin-composer label { display: block; font-size: 11.5px; color: var(--muted); margin: 7px 0 3px; }
+  .pin-composer input { width: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font-family: var(--mono); font-size: 12px; }
+  .pin-composer .row2 { display: grid; grid-template-columns: 1fr 70px; gap: 8px; }
+  .pin-composer .btn-row { display: flex; gap: 6px; margin-top: 9px; }
+  .pin-composer .btn-row button { flex: 1; border: 0; border-radius: 6px; padding: 7px 0; background: var(--accent); color: #fff; }
+  .pin-composer .btn-row button.ghost { background: #efe7d8; color: var(--accent); }
+  #pin-msg { font-size: 11.5px; margin-top: 6px; min-height: 16px; color: var(--green); }
+  #pin-msg.err { color: var(--red); }
+  .pin-row { border: 1px solid var(--line); border-radius: 8px; background: #fff; padding: 8px 10px; margin-bottom: 7px; }
+  .pin-flow { font-size: 12px; line-height: 1.7; word-break: break-all; }
+  .pin-flow code { font-size: 11px; }
+  .pin-actions { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+  .pin-actions button { border: 1px solid var(--line); background: #fdfbf6; border-radius: 5px; padding: 3px 9px; color: var(--accent); font-size: 12px; }
+  .pin-actions button:hover { background: var(--accent-soft); }
+
+  /* ---------------------------------------------------------- game */
+  .coord-banner {
+    border-radius: 8px; padding: 9px 12px; margin-bottom: 10px; font-size: 13px; line-height: 1.6;
+    background: #e8f0fe; border: 1px solid #b9cdf5; color: #1e3a8a;
+  }
+  .coord-banner b { font-family: var(--mono); }
+  .game-head { border-bottom: 2px solid var(--accent); padding-bottom: 10px; margin-bottom: 12px; }
+  .game-title { font-family: var(--serif); font-size: 20px; font-weight: 700; margin: 0 0 6px; }
+  .game-coord-line { font-size: 13px; color: var(--accent); font-weight: 600; }
+  .game-players { font-family: var(--serif); font-size: 16px; margin: 6px 0 2px; }
+  .game-meta { color: var(--muted); font-size: 12px; }
+  .game-columns { display: grid; grid-template-columns: minmax(240px, 1fr) auto; gap: 14px; align-items: start; }
+  .card { border: 1px solid var(--line); border-radius: 8px; background: #fff; padding: 10px 12px; margin-bottom: 12px; }
+  .card h3 { margin: 0 0 8px; font-size: 13.5px; color: var(--accent); letter-spacing: 1px; }
+  .move-list { max-height: 520px; overflow-y: auto; border: 1px solid #f0eade; border-radius: 6px; }
+  .move-row {
+    width: 100%; display: grid; grid-template-columns: 46px 1fr auto; gap: 8px; align-items: center;
+    border: 0; border-bottom: 1px solid #f4efe3; background: #fff; text-align: left; padding: 6px 10px;
+  }
+  .move-row:nth-child(even) { background: #fdfbf6; }
+  .move-row:hover { background: var(--accent-soft); }
+  .move-row.active { background: #f6e2c8; box-shadow: inset 3px 0 0 var(--accent); }
+  .move-n { font-family: var(--mono); color: var(--muted); font-size: 12px; }
+  .move-text { font-family: var(--serif); font-size: 15.5px; font-weight: 600; }
+  .move-coord { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .move-offset { grid-column: 2 / 4; font-family: var(--mono); font-size: 10.5px; color: #b0a48c; }
+  .board-card { width: 520px; max-width: 100%; }
+  .board { width: 100%; height: auto; display: block; }
+  .river-text { font-size: 25px; fill: #8a5a2b; font-family: var(--serif); text-anchor: middle; dominant-baseline: central; letter-spacing: 8px; }
+  .coord-label { font-size: 10px; fill: #9a7b52; font-family: var(--mono); text-anchor: middle; }
+  .dot-off { fill: #eef3ff; stroke: #1d4ed8; stroke-width: 1.4; }
+  .dot-on { fill: #fde7c8; stroke: #b45309; stroke-width: 2; }
+  .dot-text { font-size: 10px; fill: #1d4ed8; text-anchor: middle; dominant-baseline: central; font-family: var(--mono); }
+  .dot-on ~ .dot-text { fill: #b45309; }
+  .move-tag { font-size: 15px; font-weight: 700; fill: #92400e; font-family: var(--serif); text-anchor: middle;
+    paint-order: stroke; stroke: #f3d9a4; stroke-width: 4px; stroke-linejoin: round; }
+  .move-tag .move-coord { font-size: 10px; font-family: var(--mono); font-weight: 400; }
+  .board-note { font-size: 11.5px; color: var(--muted); margin-top: 6px; line-height: 1.6; }
+  .comment { border-left: 3px solid var(--accent); background: #fdf6ec; padding: 8px 12px; border-radius: 0 6px 6px 0;
+    margin-bottom: 8px; line-height: 1.8; font-family: var(--serif); font-size: 13.5px; white-space: pre-wrap; }
+
+  /* ---------------------------------------------------------- right tabs */
+  .tabs { display: flex; gap: 4px; margin-bottom: 10px; background: #e7dfce; border-radius: 8px; padding: 3px; }
+  .tabs button { flex: 1; border: 0; background: transparent; padding: 7px 0; border-radius: 6px; color: var(--muted); font-weight: 600; }
+  .tabs button.active { background: var(--panel); color: var(--accent); box-shadow: 0 1px 3px rgba(0,0,0,.15); }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+  #search-form { display: flex; gap: 6px; margin-bottom: 10px; }
+  #search-q { flex: 1; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font-size: 13px; }
+  #search-form button { border: 0; border-radius: 6px; padding: 0 16px; background: var(--accent); color: #fff; font-weight: 600; }
+  .hit { border: 1px solid var(--line); border-radius: 8px; background: #fff; margin-bottom: 8px; display: flex; align-items: stretch; }
+  .hit-main { flex: 1; text-align: left; border: 0; background: transparent; padding: 9px 11px; }
+  .hit-main:hover { background: var(--accent-soft); }
+  .hit-coord { font-weight: 700; color: var(--accent); font-size: 13px; }
+  .hit-players { font-size: 12px; color: var(--ink); margin: 3px 0; }
+  .hit-snip { font-size: 11.5px; color: var(--muted); line-height: 1.6; }
+  .hit-pin { border: 0; border-left: 1px solid var(--line); background: #faf5ea; color: var(--accent); border-radius: 0 8px 8px 0; padding: 0 10px; writing-mode: vertical-rl; letter-spacing: 2px; font-size: 12px; }
+  .hit-pin:hover { background: #f3e6d6; }
+
+  .draft-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .draft-actions button { padding: 6px 10px; font-size: 12px; }
+  .draft-item { width: 100%; text-align: left; border: 1px solid var(--line); background: #fff; border-radius: 8px; padding: 8px 10px; margin-bottom: 7px; }
+  .draft-item:hover { background: var(--accent-soft); }
+  .badge { display: inline-block; font-size: 10.5px; padding: 1px 7px; border-radius: 999px; font-weight: 700; vertical-align: middle; margin-left: 6px; }
+  .badge.ok { background: var(--ok-bg); color: var(--green); }
+  .badge.warn { background: var(--warn-bg); color: var(--amber); }
+  .badge.replay { background: #eef2ff; color: var(--blue); }
+  .quarantine-badge { background: var(--danger-bg); color: var(--red); }
+  .draft-card { border: 1px solid var(--line); border-radius: 8px; background: #fff; padding: 10px 12px; margin-bottom: 10px; }
+  .draft-card.quarantine { border-color: #f0c4c0; background: #fff8f7; }
+  .draft-card h4 { margin: 0 0 8px; font-size: 13px; color: var(--accent); }
+  .draft-title { font-size: 14px; font-weight: 700; margin-bottom: 4px; }
+  .kv { font-size: 12px; color: var(--muted); line-height: 1.8; }
+  .chip { display: inline-block; background: var(--accent-soft); color: var(--accent); border-radius: 999px; padding: 1px 9px; font-size: 11.5px; margin: 2px 3px 0 0; font-family: var(--mono); }
+  .draft-game { display: flex; justify-content: space-between; align-items: center; gap: 8px; border-top: 1px dashed var(--line); padding: 7px 0; font-size: 12.5px; flex-wrap: wrap; }
+  .draft-game-actions { display: flex; gap: 5px; }
+  .draft-game-actions button { border: 1px solid var(--line); background: #fdfbf6; border-radius: 5px; padding: 3px 8px; font-size: 11.5px; color: var(--accent); }
+  .hint-card { border: 1px solid #f0d2cf; border-radius: 6px; background: #fff; padding: 7px 10px; margin-bottom: 7px; }
+  .hint-kv { font-family: var(--mono); font-size: 11px; color: #6b4a47; line-height: 1.7; word-break: break-all; }
+  .commit-row { font-size: 12.5px; padding: 4px 0; border-top: 1px dashed var(--line); }
+  .pending { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); font-size: 11px; background: #f6f1e6; padding: 8px; border-radius: 6px; max-height: 180px; overflow: auto; }
+  details.draft-card summary { cursor: pointer; font-size: 12.5px; color: var(--muted); }
+
+  .cmp-head { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: 12px; line-height: 1.7; margin-bottom: 8px; }
+  .cmp-head > div { border: 1px solid var(--line); border-radius: 8px; background: #fff; padding: 8px; word-break: break-all; }
+  .cmp-common { background: var(--ok-bg); border: 1px solid #bfe3cd; color: var(--green); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; margin-bottom: 8px; line-height: 1.6; }
+  .cmp-table { width: 100%; border-collapse: collapse; font-size: 12.5px; background: #fff; border-radius: 8px; overflow: hidden; }
+  .cmp-table th, .cmp-table td { border: 1px solid var(--line); padding: 5px 7px; text-align: center; }
+  .cmp-table th { background: #f0e8d8; color: var(--accent); }
+  .cmp-table tr.same td { background: #f4faf6; }
+  .cmp-table tr.diff td { background: #fdecec; }
+  .cmp-move { border: 0; background: transparent; font-family: var(--serif); font-size: 14px; font-weight: 600; color: var(--ink); padding: 2px 4px; border-radius: 4px; }
+  .cmp-move:hover { background: #f3e6d6; color: var(--accent); }
+  .loading { color: var(--muted); padding: 14px; text-align: center; font-size: 13px; }
+  @media (max-width: 1180px) {
+    .layout { grid-template-columns: 300px minmax(0,1fr); }
+    .right-pane { grid-column: 1 / -1; max-height: 420px; }
+    .game-columns { grid-template-columns: 1fr; }
+    .board-card { width: 100%; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">分卷棋谱阅读器<span class="sub">qipu-stream/1 · 局号每卷从 1 起 · 引用坐标 v卷-局</span></div>
+  <div class="status"><span id="health-dot" class="dot"></span><span id="health-text">正在连接…</span></div>
+</header>
+
+<main class="layout">
+  <aside class="pane tree-pane">
+    <div class="pane-head">
+      <h2>卷目</h2>
+      <button id="reload-volumes" type="button">刷新</button>
+    </div>
+    <div id="volume-tree"><div class="placeholder">加载卷目…</div></div>
+
+    <div class="pane-head" style="margin-top:16px"><h2>钉卷关联</h2></div>
+    <form id="pin-form" class="pin-composer">
+      <label>钉源（已提交 ref 或 draft 键）</label>
+      <input id="pin-source" placeholder="v0001-g0004 或 draft:sid:v0001:g0004" autocomplete="off">
+      <div class="btn-row">
+        <button type="button" class="ghost" id="use-current-source">用当前对局作源</button>
+      </div>
+      <div class="row2">
+        <div>
+          <label>钉目标（必须已提交）</label>
+          <input id="pin-target" placeholder="v0002-g0001" autocomplete="off">
+        </div>
+        <div>
+          <label>手</label>
+          <input id="pin-move" type="number" min="1" value="1">
+        </div>
+      </div>
+      <label>备注（可选）</label>
+      <input id="pin-note" placeholder="例如：相邻卷同开局对照" autocomplete="off">
+      <div class="btn-row"><button type="submit">创建钉关联</button></div>
+      <div id="pin-msg"></div>
+    </form>
+    <div id="pin-list"></div>
+  </aside>
+
+  <section class="pane game-pane">
+    <div id="coord-banner" class="coord-banner hidden"></div>
+    <div id="game-view">
+      <div class="placeholder" style="padding:40px 10px;text-align:center">
+        从左侧卷目选择一局，或在右侧「检索」中按棋手 / 棋评 / 着法搜索。<br>
+        检索点击会给出纸谱卷页号、局号与精确落手位置。
+      </div>
+    </div>
+  </section>
+
+  <aside class="pane right-pane">
+    <nav class="tabs">
+      <button type="button" data-tab="search" class="active">检索</button>
+      <button type="button" data-tab="draft">末局预览</button>
+      <button type="button" data-tab="compare">开局对照</button>
+    </nav>
+
+    <section data-panel="search" class="tab-panel active">
+      <form id="search-form">
+        <input id="search-q" placeholder="如：炮八平七 / 陈大同 / 周鹤鸣 / QVB">
+        <button type="submit">检索</button>
+      </form>
+      <div id="search-results"><div class="placeholder">支持多词 AND；着法命中会锚定到具体手。草稿与旁路局号不参与检索。</div></div>
+    </section>
+
+    <section data-panel="draft" class="tab-panel">
+      <div class="draft-actions">
+        <button type="button" id="draft-refresh">刷新草稿</button>
+        <button type="button" id="demo-start">演练：卷界前暂停</button>
+        <button type="button" id="demo-resume" disabled>续传剩余字节(5B/片)</button>
+      </div>
+      <div id="draft-list"></div>
+      <div id="draft-detail"></div>
+    </section>
+
+    <section data-panel="compare" class="tab-panel">
+      <div id="compare-view"><div class="placeholder">在左侧「钉卷关联」中对两个已提交对局点击「对照开局」，即可逐手对齐相同开局与岔路。</div></div>
+    </section>
+  </aside>
+</main>
+
+<script>
+"use strict";
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+const state = { game: null, click: null, selectedMove: 1, currentRef: null };
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  const ct = res.headers.get("content-type") || "";
+  const data = ct.includes("application/json") ? await res.json() : await res.text();
+  if (!res.ok) throw new Error((data && data.message) || ("HTTP " + res.status));
+  return data;
+}
+
+function switchTab(name) {
+  $$(".tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
+  $$(".tab-panel").forEach(p => p.classList.toggle("active", p.dataset.panel === name));
+}
+
+/* ------------------------------------------------------------- health */
+async function loadHealth() {
+  try {
+    const h = await api("/api/health");
+    $("#health-dot").className = "dot ok";
+    $("#health-text").textContent = `已连接 · ${h.volumes} 卷已提交 · ${h.store}`;
+  } catch (e) {
+    $("#health-dot").className = "dot err";
+    $("#health-text").textContent = "后端连接失败：" + e.message;
+  }
+}
+
+/* ------------------------------------------------------------- tree */
+async function loadVolumes() {
+  const box = $("#volume-tree");
+  try {
+    const data = await api("/api/volumes");
+    if (!data.volumes.length) {
+      box.innerHTML = '<div class="placeholder">尚无已提交卷。请用 <code>python3 -m qipu build --store &lt;dir&gt; file.qipu</code> 导入。</div>';
+      return;
+    }
+    box.innerHTML = data.volumes.map(v => `
+      <div class="vol-block" data-v="${v.volume_no}">
+        <button type="button" class="vol-row" data-v="${v.volume_no}">
+          <span class="caret">▸</span>
+          <span class="vol-title">卷${v.volume_no} 《${esc(v.title || "未命名")}》</span>
+          <span class="vol-meta">纸页 ${v.page0 == null ? "?" : v.page0}–${v.page1 == null ? "?" : v.page1} · ${v.game_count} 局 · ${esc(v.index_file)}</span>
+        </button>
+        <div class="game-list hidden"></div>
+      </div>`).join("");
+    $$(".vol-row", box).forEach(btn => btn.addEventListener("click", () => toggleVolume(btn)));
+  } catch (e) {
+    box.innerHTML = '<div class="placeholder">卷目加载失败：' + esc(e.message) + "</div>";
+  }
+}
+
+async function toggleVolume(btn) {
+  const block = btn.closest(".vol-block");
+  const list = $(".game-list", block);
+  const willOpen = list.classList.contains("hidden");
+  if (willOpen && !list.dataset.loaded) {
+    list.innerHTML = '<div class="placeholder" style="padding:8px 10px">加载局目…</div>';
+    try {
+      const idx = await api(`/api/volume/${btn.dataset.v}`);
+      list.innerHTML = idx.games.map(g => `
+        <button type="button" class="game-row" data-ref="${g.ref}">
+          <span class="gr-no">局${g.game_no}</span>
+          <span class="gr-page">p${g.paper_page == null ? "?" : g.paper_page}</span>
+          <span class="gr-players">${esc(g.red || "?")} vs ${esc(g.black || "?")}</span>
+          <span class="gr-moves">${g.move_count}手</span>
+        </button>`).join("") || '<div class="placeholder" style="padding:8px 10px">本卷无局。</div>';
+      $$(".game-row", list).forEach(r => r.addEventListener("click", () => openGame(r.dataset.ref, null)));
+      list.dataset.loaded = "1";
+    } catch (e) {
+      list.innerHTML = '<div class="placeholder" style="padding:8px 10px">加载失败：' + esc(e.message) + "</div>";
+      return;
+    }
+  }
+  list.classList.toggle("hidden", !willOpen);
+  $(".caret", btn).textContent = willOpen ? "▾" : "▸";
+}
+
+/* ------------------------------------------------------------- game */
+function parseCoord(c) {
+  if (!c) return null;
+  const m = String(c).match(/^(\d+)\s*,\s*(\d+)\s*->\s*(\d+)\s*,\s*(\d+)$/);
+  return m ? [+m[1], +m[2], +m[3], +m[4]] : null;
+}
+
+function boardSVG(moves, selectedN) {
+  const M = 38, C = 56;
+  const W = 2 * M + 8 * C, H = 2 * M + 9 * C;
+  const X = x => M + x * C;
+  const Y = y => M + (9 - y) * C;
+  let s = `<svg viewBox="0 0 ${W} ${H}" class="board" role="img" aria-label="着法坐标图">`;
+  s += '<defs><marker id="qipu-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#b45309"/></marker></defs>';
+  s += `<rect x="${M - 16}" y="${M - 16}" width="${W - 2 * M + 32}" height="${H - 2 * M + 32}" rx="12" fill="#f3d9a4" stroke="#8b5e34" stroke-width="2"/>`;
+  for (let y = 0; y <= 9; y++) {
+    s += `<line x1="${X(0)}" y1="${Y(y)}" x2="${X(8)}" y2="${Y(y)}" stroke="#6b4423" stroke-width="1.1"/>`;
+  }
+  s += `<line x1="${X(0)}" y1="${Y(9)}" x2="${X(0)}" y2="${Y(0)}" stroke="#6b4423" stroke-width="2.2"/>`;
+  s += `<line x1="${X(8)}" y1="${Y(9)}" x2="${X(8)}" y2="${Y(0)}" stroke="#6b4423" stroke-width="2.2"/>`;
+  for (let x = 1; x <= 7; x++) {
+    s += `<line x1="${X(x)}" y1="${Y(9)}" x2="${X(x)}" y2="${Y(5)}" stroke="#6b4423" stroke-width="1.1"/>`;
+    s += `<line x1="${X(x)}" y1="${Y(4)}" x2="${X(x)}" y2="${Y(0)}" stroke="#6b4423" stroke-width="1.1"/>`;
+  }
+  const diag = (x1, y1, x2, y2) => `<line x1="${X(x1)}" y1="${Y(y1)}" x2="${X(x2)}" y2="${Y(y2)}" stroke="#6b4423" stroke-width="1.1"/>`;
+  s += diag(3, 9, 5, 7) + diag(5, 9, 3, 7) + diag(3, 0, 5, 2) + diag(5, 0, 3, 2);
+  const ry = (Y(5) + Y(4)) / 2;
+  s += `<text x="${X(2)}" y="${ry}" class="river-text">楚 河</text>`;
+  s += `<text x="${X(6)}" y="${ry}" class="river-text">汉 界</text>`;
+  for (let x = 0; x <= 8; x++) s += `<text x="${X(x)}" y="${H - 12}" class="coord-label">x${x}</text>`;
+  for (let y = 0; y <= 9; y++) s += `<text x="12" y="${Y(y) + 4}" class="coord-label">y${y}</text>`;
+
+  moves.forEach(m => {
+    const c = parseCoord(m.coord);
+    if (!c) return;
+    const on = m.n === selectedN;
+    s += `<circle cx="${X(c[2])}" cy="${Y(c[3])}" r="11" class="${on ? "dot-on" : "dot-off"}"/>`;
+    s += `<text x="${X(c[2])}" y="${Y(c[3]) + 0.5}" class="dot-text" style="${on ? "fill:#b45309" : ""}">${m.n}</text>`;
+  });
+
+  const cur = moves.find(m => m.n === selectedN) || moves[0];
+  const cc = cur ? parseCoord(cur.coord) : null;
+  if (cc) {
+    const [fx, fy, tx, ty] = cc;
+    s += `<line x1="${X(fx)}" y1="${Y(fy)}" x2="${X(tx)}" y2="${Y(ty)}" stroke="#b45309" stroke-width="3.4" marker-end="url(#qipu-arrow)" opacity="0.92"/>`;
+    s += `<circle cx="${X(fx)}" cy="${Y(fy)}" r="15" fill="none" stroke="#b45309" stroke-width="2.4"/>`;
+    s += `<circle cx="${X(tx)}" cy="${Y(ty)}" r="17" fill="rgba(180,83,9,.10)" stroke="#b45309" stroke-width="2.4"/>`;
+    const mx = (X(fx) + X(tx)) / 2, my = (Y(fy) + Y(ty)) / 2 - 14;
+    s += `<text x="${mx}" y="${my}" class="move-tag">${esc(cur.text)}<tspan class="move-coord"> ${esc(cur.coord || "")}</tspan></text>`;
+  }
+  s += "</svg>";
+  return s;
+}
+
+async function openGame(ref, move) {
+  const q = move ? `?move=${encodeURIComponent(move)}` : "";
+  $("#game-view").innerHTML = '<div class="loading">正在打开 ' + esc(ref) + " …</div>";
+  $("#coord-banner").classList.add("hidden");
+  try {
+    const data = await api(`/api/game/${encodeURIComponent(ref)}${q}`);
+    state.game = data.game;
+    state.click = data.click;
+    state.currentRef = ref;
+    state.selectedMove = data.click ? data.click.move_no : (move || 1);
+    renderGame();
+    history.replaceState(null, "", `#/game/${ref}/${state.selectedMove}`);
+    $$(".game-row").forEach(r => r.classList.toggle("active", r.dataset.ref === ref));
+    $("#pin-target").value = ref;
+    $("#pin-move").value = String(state.selectedMove);
+  } catch (e) {
+    $("#game-view").innerHTML = '<div class="placeholder" style="padding:30px;text-align:center">打开失败：' + esc(e.message) + "</div>";
+  }
+}
+
+function renderGame() {
+  const g = state.game;
+  if (!g) return;
+  const click = state.click;
+  const banner = $("#coord-banner");
+  if (click) {
+    banner.classList.remove("hidden");
+    banner.innerHTML =
+      `检索点击落点（纸谱坐标）：<b>卷${click.volume_no}</b> · 纸谱第 <b>${click.paper_page == null ? "?" : click.paper_page}</b> 页 · ` +
+      `第 <b>${click.game_no}</b> 局 · 第 <b>${click.move_no}</b> 手「${esc(click.move_text)}」` +
+      (click.coord ? ` · 坐标 ${esc(click.coord)}` : "") + ` · 字节偏移 <b>${click.offset}</b> · ref=<code>${click.ref}</code>`;
+  } else {
+    banner.classList.add("hidden");
+  }
+
+  const sel = g.moves.find(m => m.n === state.selectedMove);
+  $("#game-view").innerHTML = `
+    <div class="game-head">
+      <h1 class="game-title">卷${g.volume_no} · 第${g.g}局${g.page != null ? `（纸谱第 ${g.page} 页）` : ""}</h1>
+      <div class="game-coord-line">坐标引用 <code>${g.ref}</code> · 实谱手数 ${g.move_count} · 首手字节 ${g.first_move_offset ?? "—"}</div>
+      <div class="game-players">${esc(g.red || "?")} <span class="dim">vs</span> ${esc(g.black || "?")} ${g.result ? `· ${esc(g.result)}` : ""}</div>
+      <div class="game-meta">${[g.date, g.event].filter(Boolean).map(esc).join(" · ") || "—"}</div>
+    </div>
+    <div class="game-columns">
+      <div class="card">
+        <h3>着法手顺（点击任一手定位）</h3>
+        <div class="move-list" id="move-list">
+          ${g.moves.map(m => `
+            <button type="button" class="move-row ${m.n === state.selectedMove ? "active" : ""}" data-n="${m.n}">
+              <span class="move-n">${m.n}.</span>
+              <span class="move-text">${esc(m.text)}</span>
+              <span class="move-coord">${m.coord ? esc(m.coord) : ""}</span>
+              <span class="move-offset">offset=${m.offset}</span>
+            </button>`).join("")}
+        </div>
+      </div>
+      <div class="card board-card">
+        <h3>落子坐标图</h3>
+        <div id="board">${boardSVG(g.moves, state.selectedMove)}</div>
+        <div class="board-note">
+          ${sel && sel.coord ? `当前第 ${sel.n} 手「${esc(sel.text)}」：${esc(sel.coord)}（坐标 x 0–8 为列，y 0–9 为横线，红方基线 y=0）。`
+            : "当前手没有坐标字段，仅展示着法文本与其他带坐标手的落点。"}
+        </div>
+      </div>
+    </div>
+    ${g.comments && g.comments.length ? `
+      <div class="card">
+        <h3>棋评正文（分隔字样只作文本，不会开卷）</h3>
+        ${g.comments.map(c => `<div class="comment">${esc(c)}</div>`).join("")}
+      </div>` : ""}`;
+
+  $("#move-list").addEventListener("click", e => {
+    const row = e.target.closest(".move-row");
+    if (!row) return;
+    state.selectedMove = +row.dataset.n;
+    state.click = null;
+    renderGame();
+    const active = $(`.move-row[data-n="${state.selectedMove}"]`);
+    if (active) active.scrollIntoView({ block: "nearest" });
+    history.replaceState(null, "", `#/game/${state.currentRef}/${state.selectedMove}`);
+    $("#pin-move").value = String(state.selectedMove);
+  });
+  const active = $(`.move-row[data-n="${state.selectedMove}"]`);
+  if (active) active.scrollIntoView({ block: "center" });
+}
+
+/* ------------------------------------------------------------- search */
+$("#search-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const q = $("#search-q").value.trim();
+  const box = $("#search-results");
+  if (!q) return;
+  box.innerHTML = '<div class="loading">检索中…</div>';
+  try {
+    const data = await api("/api/search?q=" + encodeURIComponent(q) + "&limit=100");
+    if (!data.hits.length) {
+      box.innerHTML = '<div class="placeholder">无命中。注意：尚未封卷的草稿与旁路局号永远不参与检索。</div>';
+      return;
+    }
+    box.innerHTML = data.hits.map(h => `
+      <div class="hit">
+        <button type="button" class="hit-main" data-ref="${h.ref}" data-move="${h.move_no}">
+          <div class="hit-coord">卷${h.volume_no} · 纸页${h.page == null ? "?" : h.page} · 局${h.game_no} · 第${h.move_no}手${h.kind === "move" ? " " + esc(h.move_text) : ""}</div>
+          <div class="hit-players">${esc(h.red || "?")} vs ${esc(h.black || "?")} · ${esc(h.volume_title || "")} · <code>${h.ref}</code></div>
+          <div class="hit-snip">${esc(h.snippet || "")}</div>
+        </button>
+        <button type="button" class="hit-pin" data-ref="${h.ref}" data-move="${h.move_no}" title="填入钉目标">钉目标</button>
+      </div>`).join("");
+    $$(".hit-main", box).forEach(b => b.addEventListener("click", () => openGame(b.dataset.ref, +b.dataset.move)));
+    $$(".hit-pin", box).forEach(b => b.addEventListener("click", () => {
+      $("#pin-target").value = b.dataset.ref;
+      $("#pin-move").value = b.dataset.move;
+      $("#pin-msg").textContent = "已填入钉目标，可在左侧创建关联。";
+      $("#pin-msg").className = "";
+      $("#pin-target").focus();
+    }));
+  } catch (err) {
+    box.innerHTML = '<div class="placeholder">检索失败：' + esc(err.message) + "</div>";
+  }
+});
+
+/* ------------------------------------------------------------- drafts */
+function hintCard(h) {
+  const extra = Object.entries(h).filter(([k]) => !["at", "route", "kind"].includes(k));
+  return `<div class="hint-card">
+    <div><span class="badge quarantine-badge">旁路事件 · ${esc(h.kind)}</span>
+      <span class="dim">route=${esc(h.route || "secondary")}${h.at ? " · " + esc(h.at) : ""}</span></div>
+    ${extra.map(([k, v]) => `<div class="hint-kv"><code>${esc(k)}</code> = ${esc(typeof v === "object" ? JSON.stringify(v) : String(v))}</div>`).join("")}
+  </div>`;
+}
+
+function renderDraft(doc) {
+  const snap = doc.snapshot || {};
+  const sid = doc.session_id;
+  const commits = doc.commits || [];
+  const committedRefs = new Set();
+  commits.forEach(c => (c.refs || []).forEach(r => committedRefs.add(r)));
+  const hints = doc.route_hints || [];
+  const ph = snap.partial_volume_header;
+
+  $("#draft-detail").innerHTML = `
+    <div class="draft-card">
+      <div class="draft-title">会话 <code>${esc(sid)}</code>
+        ${doc.final ? '<span class="badge ok">已收尾</span>' : '<span class="badge warn">接收中 · 仅预览</span>'}
+      </div>
+      <div class="kv">更新 ${esc(doc.updated_at || "")} · 已收字节 ${snap.total_bytes ?? 0}</div>
+      <div class="kv">真正开放的卷号：${(snap.open_volume_nos || []).length
+        ? snap.open_volume_nos.map(v => `<span class="chip">卷${v}</span>`).join("")
+        : "无（卷界均已验证封卷）"}</div>
+    </div>
+    ${ph ? `<div class="draft-card" style="border-color:#e7c98f;background:#fffaef">
+      <h4>半段卷头（best-effort 预览，不建卷模型）</h4>
+      <div class="kv">${ph.partial ? "片段不完整：" : ""}识别到 <b>卷${ph.volume_no ?? "?"}</b>
+        ${ph.paper_page_start != null ? ` · 纸页 ${ph.paper_page_start}–${ph.paper_page_end ?? "?"}` : ""}
+        ${ph.title ? ` · 《${esc(ph.title)}》` : ""}</div>
+      <pre class="pending">${esc(ph.raw || "")}</pre>
+    </div>` : ""}
+    ${snap.current_game ? `<div class="draft-card">
+      <h4>当前正在进入的末局</h4>
+      <div class="kv"><code>${esc(snap.current_game.ref)}</code> 卷${snap.current_game.volume_no} 局${snap.current_game.game_no}
+        纸页 ${snap.current_game.paper_page ?? "?"} · ${esc(snap.current_game.red)} vs ${esc(snap.current_game.black)}
+        · 已收 ${snap.current_game.move_count} 手${snap.current_game.last_move_text ? " · 末手 " + esc(snap.current_game.last_move_text) : ""}</div>
+    </div>` : ""}
+    <div class="draft-card">
+      <h4>闭局次序（${snap.closed_total ?? (snap.closed_games || []).length}；预览保留最近 ${(snap.closed_games || []).length}）</h4>
+      ${(snap.closed_games || []).map(g => `
+        <div class="draft-game">
+          <div><b>次序 #${g.closed_order}</b> · <code>${g.ref}</code> · 卷${g.volume_no} 局${g.game_no}
+            · 实谱 ${g.move_count} 手${g.first_move_offset != null ? ` · 首手偏移 ${g.first_move_offset}` : ""}</div>
+          <div class="draft-game-actions">
+            <button type="button" data-draft-source="draft:${esc(sid)}:${g.ref.replace("-", ":")}">用作钉源</button>
+            ${committedRefs.has(g.ref) ? `<button type="button" data-open-ref="${g.ref}">打开已提交正文</button>` : ""}
+          </div>
+        </div>`).join("") || '<div class="dim">尚无闭局。</div>'}
+    </div>
+    <div class="draft-card quarantine">
+      <h4>另一路事件隔离区（待确认索引 ≠ 可引用正文）</h4>
+      <div class="dim" style="margin-bottom:6px">这些事件只写入 <code>draft/${esc(sid)}/hints.jsonl</code> 与预览快照，不能被检索、不能作为钉目标。</div>
+      ${hints.map(hintCard).join("") || '<div class="dim">无旁路事件。</div>'}
+    </div>
+    <div class="draft-card">
+      <h4>卷界验证后的提交记录</h4>
+      ${commits.map(c => `<div class="commit-row">卷${c.volume_no}
+        <span class="badge ${c.created ? "ok" : "replay"}">${esc(c.reason)}</span>
+        ${c.created ? "新发布" : "幂等重放，旧引用不变"} · ${c.refs.length} 局 · ${esc((c.segment_sha || "").slice(0, 12))}</div>`).join("")
+        || '<div class="dim">尚无通过摘要校验的卷界，卷保持在草稿区。</div>'}
+    </div>
+    <details class="draft-card"><summary>未完成的原始字节片段</summary>
+      <pre class="pending">${esc(snap.pending_line || snap.pending_frame || "（无）")}</pre></details>`;
+
+  $$("[data-draft-source]", $("#draft-detail")).forEach(b => b.addEventListener("click", () => {
+    $("#pin-source").value = b.dataset.draftSource;
+    $("#pin-msg").textContent = "已填入草稿钉源键；钉目标仍必须是已提交 ref。";
+    $("#pin-msg").className = "";
+  }));
+  $$("[data-open-ref]", $("#draft-detail")).forEach(b => b.addEventListener("click", () => openGame(b.dataset.openRef, null)));
+}
+
+async function loadDrafts(selectSid) {
+  try {
+    const data = await api("/api/drafts");
+    $("#draft-list").innerHTML = data.drafts.map(d => `
+      <button type="button" class="draft-item" data-sid="${esc(d.session_id)}">
+        <div><b>${esc(d.session_id)}</b>
+          ${d.final ? '<span class="badge ok">已完成</span>' : '<span class="badge warn">预览中</span>'}</div>
+        <div class="dim">${esc(d.updated_at || "")} · 开放卷 [${(d.open_volume_nos || []).join(",") || "无"}]
+          · 闭局 ${d.closed_total} · 旁路提示 ${(d.route_hints || []).length}</div>
+      </button>`).join("") || '<div class="placeholder">暂无草稿会话。运行验收或「演练」后这里会出现边收边预览。</div>';
+    $$(".draft-item", $("#draft-list")).forEach(b => b.addEventListener("click", () => loadDraft(b.dataset.sid)));
+    const sid = selectSid || (data.drafts[0] && data.drafts[0].session_id);
+    if (sid) await loadDraft(sid);
+  } catch (e) {
+    $("#draft-list").innerHTML = '<div class="placeholder">草稿加载失败：' + esc(e.message) + "</div>";
+  }
+}
+
+async function loadDraft(sid) {
+  try {
+    renderDraft(await api("/api/draft/" + encodeURIComponent(sid)));
+  } catch (e) {
+    $("#draft-detail").innerHTML = '<div class="placeholder">草稿读取失败：' + esc(e.message) + "</div>";
+  }
+}
+
+$("#draft-refresh").addEventListener("click", () => loadDrafts());
+
+$("#demo-start").addEventListener("click", async () => {
+  const btn = $("#demo-start");
+  btn.disabled = true;
+  try {
+    const r = await api("/api/demo/pair/start", { method: "POST" });
+    switchTab("draft");
+    await loadDrafts("web-pair-live");
+    renderDraft(r.preview);
+    $("#demo-resume").disabled = false;
+  } catch (e) {
+    alert("演练启动失败：" + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("#demo-resume").addEventListener("click", async () => {
+  const btn = $("#demo-resume");
+  btn.disabled = true;
+  try {
+    const r = await api("/api/demo/pair/resume", { method: "POST" });
+    renderDraft(r.preview);
+    await loadVolumes();
+    await loadPins();
+    await openGame("v0001-g0004", 7);
+  } catch (e) {
+    alert("续传失败：" + e.message);
+    btn.disabled = false;
+  }
+});
+
+/* ------------------------------------------------------------- pins */
+async function loadPins() {
+  try {
+    const data = await api("/api/pins");
+    $("#pin-list").innerHTML = (data.pins || []).map(p => `
+      <div class="pin-row">
+        <div class="pin-flow"><code>${esc(p.source_key)}</code><br>→ <code>${esc(p.target_ref)}</code> @第${p.target_move}手
+          ${p.note ? `<br><span class="dim">${esc(p.note)}</span>` : ""}</div>
+        <div class="pin-actions">
+          <button type="button" data-pin-act="target" data-pin-id="${esc(p.pin_id)}" data-ref="${esc(p.target_ref)}" data-move="${p.target_move}">打开目标</button>
+          <button type="button" data-pin-act="compare" data-pin-id="${esc(p.pin_id)}">对照开局</button>
+        </div>
+      </div>`).join("") || '<div class="dim">尚无钉关联。</div>';
+  } catch (e) {
+    $("#pin-list").innerHTML = '<div class="dim">钉列表加载失败：' + esc(e.message) + "</div>";
+  }
+}
+
+$("#pin-list").addEventListener("click", async e => {
+  const btn = e.target.closest("button[data-pin-act]");
+  if (!btn) return;
+  if (btn.dataset.pinAct === "target") {
+    openGame(btn.dataset.ref, +btn.dataset.move);
+    return;
+  }
+  try {
+    const resolved = await api("/api/pin/" + encodeURIComponent(btn.dataset.pinId));
+    const source = resolved.source || {};
+    if (source.kind === "committed" && source.game && source.game.ref) {
+      const cmp = await api(`/api/compare?a=${encodeURIComponent(source.game.ref)}&b=${encodeURIComponent(resolved.pin.target_ref)}`);
+      renderCompare(cmp);
+      switchTab("compare");
+    } else {
+      $("#compare-view").innerHTML = `
+        <div class="draft-card quarantine">
+          <h4>钉源仍在草稿隔离区，不能作为可引用正文参与对照</h4>
+          <div class="kv">源键 <code>${esc(resolved.pin.source_key)}</code> 尚未由卷界验证发布。
+          请先续传完成对应卷，使该 ref 进入提交区后再对照；目标 <code>${esc(resolved.pin.target_ref)}</code> 不受影响。</div>
+        </div>`;
+      switchTab("compare");
+    }
+  } catch (err) {
+    alert("钉解析失败：" + err.message);
+  }
+});
+
+$("#pin-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const msg = $("#pin-msg");
+  msg.className = "";
+  msg.textContent = "创建中…";
+  const body = {
+    source_key: $("#pin-source").value.trim(),
+    target_ref: $("#pin-target").value.trim(),
+    target_move: parseInt($("#pin-move").value || "1", 10),
+    note: $("#pin-note").value.trim(),
+  };
+  try {
+    await api("/api/pins", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    msg.textContent = "已创建钉关联。";
+    msg.className = "";
+    $("#pin-note").value = "";
+    loadPins();
+  } catch (err) {
+    msg.textContent = "创建失败：" + err.message;
+    msg.className = "err";
+  }
+});
+
+$("#use-current-source").addEventListener("click", () => {
+  if (state.currentRef) $("#pin-source").value = state.currentRef;
+  else { $("#pin-msg").textContent = "请先在中间打开一局已提交对局。"; $("#pin-msg").className = "err"; }
+});
+
+/* ------------------------------------------------------------- compare */
+function renderCompare(data) {
+  const a = data.a, b = data.b;
+  const divergence = data.pairs[data.common_opening_moves];
+  $("#compare-view").innerHTML = `
+    <div class="cmp-head">
+      <div><b>A</b> <code>${esc(a.ref)}</code><br>卷${a.paper.volume_no} · 纸页${a.paper.paper_page} · 局${a.paper.game_no} · ${a.move_count} 手</div>
+      <div><b>B</b> <code>${esc(b.ref)}</code><br>卷${b.paper.volume_no} · 纸页${b.paper.paper_page} · 局${b.paper.game_no} · ${b.move_count} 手</div>
+    </div>
+    <div class="cmp-common">开头 <b>${data.common_opening_moves}</b> 手完全相同${divergence ? `；第 <b>${divergence.move_no}</b> 手分开（A：${esc(divergence.a.text)} / B：${esc(divergence.b.text)}）` : "；两局全部相同"}。点击任意着法可跳到对应纸谱落点。</div>
+    <table class="cmp-table">
+      <thead><tr><th>手</th><th>A</th><th>B</th><th>判定</th></tr></thead>
+      <tbody>${data.pairs.map(p => `
+        <tr class="${p.same ? "same" : "diff"}">
+          <td>${p.move_no}</td>
+          <td><button type="button" class="cmp-move" data-ref="${esc(a.ref)}" data-n="${p.move_no}">${esc(p.a.text)}</button></td>
+          <td><button type="button" class="cmp-move" data-ref="${esc(b.ref)}" data-n="${p.move_no}">${esc(p.b.text)}</button></td>
+          <td>${p.same ? "＝" : "≠"}</td>
+        </tr>`).join("")}</tbody>
+    </table>`;
+  $$(".cmp-move", $("#compare-view")).forEach(btn => btn.addEventListener("click", () => openGame(btn.dataset.ref, +btn.dataset.n)));
+}
+
+/* ------------------------------------------------------------- tabs / init */
+$$(".tabs button").forEach(b => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+$("#reload-volumes").addEventListener("click", loadVolumes);
+
+(function init() {
+  loadHealth();
+  loadVolumes();
+  loadDrafts();
+  loadPins();
+  const m = location.hash.match(/^#\/game\/(v\d{4}-g\d{4})\/(\d+)$/);
+  if (m) openGame(m[1], +m[2]);
+})();
+</script>
+</body>
+</html>
